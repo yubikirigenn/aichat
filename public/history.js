@@ -1,7 +1,16 @@
 /* Stored UI history and model context are separate, lossless sources of truth.
  * Derived context is bounded; original timelines and tool details remain saved. */
 function messageHistoryText(message,{compact=false}={}) {
-  if(message.role!=="assistant"||message.internal)return String(message.content||"");
+  if(message.role!=="assistant"||message.internal||message.hidden)return String(message.content||"");
+  // The turn's real tool calls/results stay in the model history, so the
+  // final answer is sent as written instead of repeating a JSON action log.
+  if(compact&&message.toolContextKept){
+    const parts=[];
+    if(message.content)parts.push(message.content);
+    if(message.error)parts.push("[実行停止理由]\n"+message.error);
+    if(!parts.length&&message.reasoning)parts.push("[この応答はThinkingのみで、利用者向けの結論・原因説明は記録されていません。原因が確定したと推測しないでください。]");
+    return parts.join("\n\n");
+  }
   const sections=[];
   for(const entry of message.timeline||[]){
     if(entry.kind==="text"&&entry.text&&!sections.includes(entry.text))sections.push(entry.text);
@@ -41,7 +50,7 @@ function savedChatSnapshot(chat){
 }
 function restoreChatSnapshot(chat){
   const messages=(chat.messages||[]).map(m=>m._streaming?{...m,_streaming:false,error:m.error||"前回の生成が完了する前にページが閉じられました。保存済みの途中経過です。"}:m);
-  const restored={...chat,messages};
-  if(chat.messages?.some(m=>m._streaming)&&restored.resumeState)restored.resumeState={...restored.resumeState,status:"interrupted",reason:"ページ再読込による中断"};
+  // Older saves carried a separate interruption record; the history itself is now the record.
+  const {resumeState,...restored}={...chat,messages};
   return restored;
 }

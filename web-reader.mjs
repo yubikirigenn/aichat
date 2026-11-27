@@ -43,12 +43,50 @@ export async function readWebPage(url, { fetchImpl = fetch, validateUrl = () => 
             chunks.push(value);
           }
         } finally { await reader.cancel().catch(() => {}); }
-        return { raw: Buffer.concat(chunks).toString("utf8"), bytes: size, contentType: response.headers.get("content-type") || "", status: response.status, final_url: current, attempts: attempt };
+        const body = Buffer.concat(chunks);
+        return { raw: body.toString("utf8"), body, bytes: size, contentType: response.headers.get("content-type") || "", status: response.status, final_url: current, attempts: attempt };
       }
     } catch (error) {
       const details = webFailure(error);
       if (!details.retryable || details.upstream_status === 429 || attempt === 2) throw Object.assign(new Error(details.code === "web_fetch_timeout" ? "URLの取得がタイムアウトしました。" : error.message || "Web読取に失敗しました。"), details, { code: error.code || details.code, attempts: attempt });
       await retryDelay();
     }
+  }
+}
+
+// Response bytes are decoded by the declared or embedded charset (Shift_JIS,
+// EUC-JP, ...), not assumed to be UTF-8.
+export function decodeWebBody(buffer, contentType = "") {
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || "");
+  let label = /charset\s*=\s*["']?([\w.:-]+)/i.exec(contentType)?.[1];
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = "utf-8";
+  else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
+  if (!label) {
+    const head = bytes.subarray(0, 4096).toString("latin1");
+    label = /<meta[^>]+charset\s*=\s*["']?([\w.:-]+)/i.exec(head)?.[1] || /<\?xml[^>]+encoding\s*=\s*["']([\w.:-]+)/i.exec(head)?.[1];
+  }
+  try { return new TextDecoder(label || "utf-8").decode(bytes); }
+  catch { return new TextDecoder("utf-8").decode(bytes); }
+}
+export function webContentKind(contentType = "", buffer = Buffer.alloc(0)) {
+  const type = String(contentType).toLowerCase().split(";")[0].trim();
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || "");
+  const head = bytes.subarray(0, 2048).toString("latin1");
+  if (type === "application/pdf" || head.startsWith("%PDF-")) return "pdf";
+  if (/^text\/html|application\/xhtml/.test(type) || /<html[\s>]|<!doctype html/i.test(head)) return "html";
+  const binary = bytes.subarray(0, 2048).includes(0);
+  if (!type || /^text\/|json|xml|javascript|csv|yaml|markdown/.test(type)) return binary ? "unsupported" : "text";
+  return "unsupported";
+}
+export async function extractPdfText(buffer) {
+  // Loaded on first use so ordinary startups do not pay for the PDF engine.
+  const { extractText, getDocumentProxy } = await import("unpdf");
+  const pdf = await getDocumentProxy(new Uint8Array(buffer));
+  try {
+    const { totalPages, text } = await extractText(pdf, { mergePages: false });
+    return { pages: totalPages, text: text.map((page, index) => `[p.${index + 1}]\n${String(page).trim()}`).join("\n\n") };
+  } finally {
+    await pdf.destroy?.();
   }
 }

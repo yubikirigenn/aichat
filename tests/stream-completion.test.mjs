@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 const html=readFileSync(new URL("../public/index.html",import.meta.url),"utf8");
-const source=html.slice(html.indexOf("async function consumeChatStream("),html.indexOf("async function retryWithClientWebTools("));
+const source=html.slice(html.indexOf("async function consumeChatStream("),html.indexOf("const RESTART_ERROR_CODES="));
 const event=data=>"data: "+JSON.stringify(data)+"\n\n";
 const choice=(delta,finish_reason)=>({choices:[{delta,finish_reason}]});
 function request(body,extra={}){
-  return runInNewContext(source+";(async(body,onUpdate)=>consumeChatStream(await fetchChatResponse(body),body,onUpdate))",{setTimeout,clearTimeout,TextDecoder,getApiKey:()=>"test",abortController:new AbortController(),fetchChatResponse:async()=>new Response(body),serverToolFailure:()=>false,hasOpenRouterWebSearch:()=>false,...extra});
+  return runInNewContext(source+";(async(body,onUpdate)=>consumeChatStream(await fetchChatResponse(body),body,onUpdate))",{setTimeout,clearTimeout,TextDecoder,getApiKey:()=>"test",abortController:new AbortController(),fetchChatResponse:async()=>new Response(body),...extra});
 }
 test("SSE flushes the final unterminated data line and accepts explicit stop without DONE",async()=>{
   const r=await request(event(choice({content:"one"}))+"data: "+JSON.stringify(choice({content:"two"},"stop")))({});
@@ -18,10 +18,10 @@ test("EOF without finish/DONE is an interruption, preserving live Thinking",asyn
   await assert.rejects(request(event(choice({reasoning:"still working"})))({},m=>{live=m.reasoning}),e=>e.message.includes("終了通知なし")&&e.partialMessage.reasoning==="still working");
   assert.equal(live,"still working");
 });
-test("output limit and content filtering cannot silently become completed answers",async()=>{
-  for(const reason of ["length","content_filter"]){
-    await assert.rejects(request(event(choice({reasoning:"partial"},reason))+"data: [DONE]\n\n")({}),e=>e.partialMessage.reasoning==="partial"&&/上限|停止/.test(e.message));
-  }
+test("output limit is returned for automatic continuation; content filtering still fails explicitly",async()=>{
+  const cut=await request(event(choice({content:"partial"},"length"))+"data: [DONE]\n\n")({});
+  assert.equal(cut.finish,"length");assert.equal(cut.msg.content,"partial");
+  await assert.rejects(request(event(choice({reasoning:"partial"},"content_filter"))+"data: [DONE]\n\n")({}),e=>e.partialMessage.reasoning==="partial"&&/停止/.test(e.message));
 });
 test("DONE-only termination remains compatible and the caller can recover an empty answer",async()=>{
   const result=await request(event(choice({reasoning:"thought"}))+"data: [DONE]\n\n")({});
@@ -53,14 +53,23 @@ test("ongoing Thinking can continue past the previous absolute deadline",async()
   const run=request("",{Date:{now:()=>clock},fetchChatResponse:async()=>({body:{getReader:()=>reader}})});
   const result=await run({});assert.equal(result.msg.content,"done");assert.equal(result.msg.reasoning,"more thinking".repeat(8));assert.equal(cancelled,false);
 });
-test("supervisor questions disable tools without disabling Thinking or shrinking the output limit",async()=>{
-  let captured;
-  const roundSource=html.slice(html.indexOf("async function streamRound("),html.indexOf("async function sendMessage("));
-  const run=runInNewContext(roundSource+";streamRound",{
-    getApiKey:()=>"test",selectedModel:()=>({provider:"groq",id:"test",supportsTools:true}),activeChat:()=>({id:"chat"}),
+test("rounds offer tools with auto choice; models without tools get no tool protocol",async()=>{
+  const roundSource=html.slice(html.indexOf("const RESTART_ERROR_CODES="),html.indexOf("async function sendMessage("));
+  const bodies=[];
+  const make=supportsTools=>runInNewContext(roundSource+";streamRound",{
+    getApiKey:()=>"test",selectedModel:()=>({provider:"groq",id:"test",supportsTools}),activeChat:()=>({id:"chat"}),
     settings:{temperature:0.4,maxTokens:16384,reasoning:true},buildTools:()=>[{function:{name:"web_search"}}],
-    performStreamRequest:async body=>{captured=body;return {msg:{content:"question"}}},
+    performStreamRequest:async body=>{bodies.push(body);return {msg:{content:"ok"}}},
   });
-  await run([],false,null,null,{finalize:true,forceTool:"web_search"});
-  assert.equal(captured.tools,undefined);assert.equal(captured.tool_choice,undefined);assert.equal(captured.max_tokens,16384);assert.equal(captured.reasoning.enabled,true);
+  const history=[{role:"user",content:"q"},{role:"assistant",content:"",tool_calls:[{id:"a",function:{name:"web_search",arguments:"{}"}}]},{role:"tool",tool_call_id:"a",content:"{}"}];
+  await make(true)(history);await make(false)(history);
+  assert.equal(bodies[0].tool_choice,"auto");assert.equal(bodies[0].tools.length,1);assert.equal(bodies[0].max_tokens,16384);assert.equal(bodies[0].reasoning.enabled,true);assert.equal(bodies[0].messages.length,3);
+  assert.equal(bodies[1].tools,undefined);assert.equal(bodies[1].messages.length,2);assert.equal(bodies[1].messages[1].tool_calls,undefined);
+});
+test("server restarts are retryable by code, unlike user stops",()=>{
+  const helpers=runInNewContext(html.slice(html.indexOf("const RESTART_ERROR_CODES="),html.indexOf("async function streamRound("))+";({restartableGenerationError})");
+  assert.equal(helpers.restartableGenerationError({code:"server_restarting"}),true);
+  assert.equal(helpers.restartableGenerationError({code:"delivery_lost"}),true);
+  assert.equal(helpers.restartableGenerationError({code:"user_cancelled"}),false);
+  assert.equal(helpers.restartableGenerationError(new Error("x")),false);
 });

@@ -57,7 +57,7 @@ async function openReconnectStream(body,{id,recover=false,signal,request,onState
         const binary=data.encoding==="base64"?data.chunks.map(chunk=>Uint8Array.from(atob(chunk),c=>c.charCodeAt(0))):null;
         const advance=binary?binary.reduce((n,chunk)=>n+chunk.byteLength,0):data.chunks.length;
         if(data.cursor!==cursor+advance)throw new Error("再接続APIの受信位置が不正です。");
-        if(data.error)throw new Error(data.error);
+        if(data.error)throw Object.assign(new Error(data.error),{code:data.error_code,httpStatus:data.status});
         if(data.status>=400&&data.done){
           const detail=binary?binary.map(bytes=>new TextDecoder().decode(bytes)).join(""):data.chunks.join("");let parsed;try{parsed=JSON.parse(detail)}catch{}
           const error=new Error(parsed?.error?.message||detail||`生成エラー (${data.status})`);error.httpStatus=data.status;error.code=parsed?.error?.code;error.retryAfter=parsed?.retry_after;throw error;

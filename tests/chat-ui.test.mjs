@@ -91,9 +91,9 @@ test("browser: stable streaming, real generation flow, scrolling and responsive 
     });
     await page.evaluate(async()=>{
       let round=0;
-      streamRound=async(messages,forced,onUpdate)=>{
+      streamRound=async(messages,onUpdate)=>{
         round++;
-        const msg=round===1?{role:"assistant",content:"調査します。",reasoning:"条件を確認しています。",tool_calls:[{id:"test-time",function:{name:"current_datetime",arguments:"{}"}}]}:{role:"assistant",reasoning:"確認できました。",content:"# 回答\n\n"+"動作確認の本文です。\n\n".repeat(80)};
+        const msg=round===1?{role:"assistant",content:"調査します。",reasoning:"条件を確認しています。",tool_calls:[{id:"test-time",function:{name:"workspace_list_files",arguments:"{}"}}]}:{role:"assistant",reasoning:"確認できました。",content:"# 回答\n\n"+"動作確認の本文です。\n\n".repeat(80)};
         onUpdate({...msg});return {msg,usage:{completion_tokens:20,cost:0,...(round===1?{prompt_tokens:2000,prompt_tokens_details:{cached_tokens:1000}}:{})}};
       };
       document.querySelector("#prompt").value="テスト";await sendMessage();
@@ -170,9 +170,9 @@ test("browser: stable streaming, real generation flow, scrolling and responsive 
     });
     const generation=await page.evaluate(async()=>{
       let round=0,ordered=false;
-      streamRound=async(messages,forced,onUpdate)=>{
+      streamRound=async(messages,onUpdate)=>{
         round++;
-        if(round===2){const tools=messages.filter(m=>m.role==="tool");ordered=tools.map(t=>t.tool_call_id).join(",")==="read-a,read-b,read-c"&&tools.every(t=>JSON.parse(t.content).result_ref)}
+        if(round===2){const tools=messages.filter(m=>m.role==="tool"&&m.tool_call_id.startsWith("read-"));ordered=tools.map(t=>t.tool_call_id).join(",")==="read-a,read-b,read-c"&&tools.every(t=>JSON.parse(t.content.split("\n--- content ---\n")[0]).result_ref)}
         const msg=round===1?{role:"assistant",content:"",tool_calls:["a","b","c"].map(id=>({id:"read-"+id,function:{name:"web_fetch",arguments:JSON.stringify({url:"https://example.com/"+id})}}))}:{role:"assistant",content:"並列取得を確認しました。"};
         onUpdate(msg);return {msg};
       };
@@ -253,48 +253,47 @@ test("browser: stable streaming, real generation flow, scrolling and responsive 
       };
       els.prompt.value="再開の検証";await sendMessage();
     });
-    assert.equal(await page.evaluate(()=>activeChat().resumeState.status),"interrupted");
-    assert.equal(await page.evaluate(()=>activeChat().resumeState.operations.some(op=>op.name==="workspace_write_file"&&op.status==="completed")),true);
+    // The interrupted turn keeps its real call/result in the history (no separate handoff record).
+    assert.equal(await page.evaluate(()=>activeChat().messages.some(m=>m.hidden&&m.role==="tool"&&m.content.includes("resume-check.txt"))),true);
     await page.reload();await page.waitForFunction(()=>db?.version===4&&chatHistoryReady);
     const resumed=await page.evaluate(async()=>{
       document.querySelector("#settingsDialog").close();setApiKey("test-password",false);
       let context="";
-      streamRound=async messages=>{context=messages.map(m=>m.content).filter(v=>typeof v==="string").join("\n");return {msg:{role:"assistant",content:"作成済みファイルを確認して続けます。"}}};
+      streamRound=async messages=>{context=messages.map(m=>typeof m.content==="string"?m.content:"").join("\n")+JSON.stringify(messages.map(m=>m.tool_calls||[]));return {msg:{role:"assistant",content:"作成済みファイルを確認して続けます。"}}};
       els.prompt.value="続きから再開して";await sendMessage();
-      return {hasRecord:context.includes("中断・作業引継ぎ記録")&&context.includes("resume-check.txt")&&context.includes("completed"),cleared:!activeChat().resumeState,content:(await getFile("resume-check.txt")).content};
+      return {hasRecord:context.includes("resume-check.txt")&&context.includes("resume test interruption")&&!context.includes("中断・作業引継ぎ記録"),noRecordObject:!activeChat().resumeState,content:(await getFile("resume-check.txt")).content};
     });
-    assert.equal(resumed.hasRecord,true);assert.equal(resumed.cleared,true);assert.equal(resumed.content,"created once");
-    const stagnation=await page.evaluate(async()=>{
-      settings.supervisorInterval=3;let rounds=0,redirected=false,finalized=false;const originalAux=requestAuxiliaryAI;
-      requestAuxiliaryAI=async()=>JSON.stringify({action:"ask_user",reason:"開始ボタンを押した後の挙動が未観測です",guidance:"開始画面が残るか利用者に確認してください"});
-      streamRound=async(messages,forced,onUpdate,onEvent,options)=>{
-        rounds++;redirected||=messages.some(m=>typeof m.content==="string"&&m.content.includes("監視AIの判断"));
-        if(options.finalize){finalized=true;return {msg:{role:"assistant",content:"開始ボタンを押した後も開始画面が残りますか？"}}}
-        return {msg:{role:"assistant",content:"確認します",tool_calls:[{id:"stale-"+rounds,function:{name:"workspace_preview",arguments:'{"action":"inspect"}'}}]}};
+    assert.equal(resumed.hasRecord,true);assert.equal(resumed.noRecordObject,true);assert.equal(resumed.content,"created once");
+    const repeated=await page.evaluate(async()=>{
+      let rounds=0,notice=false;
+      streamRound=async messages=>{
+        rounds++;notice||=messages.some(m=>m.role==="tool"&&m.content.includes("repeat_notice"));
+        if(rounds<=3)return {msg:{role:"assistant",content:"確認します",tool_calls:[{id:"same-"+rounds,function:{name:"workspace_list_files",arguments:"{}"}}]}};
+        return {msg:{role:"assistant",content:"同じ結果なので方法を変えます"}};
       };
-      els.prompt.value="挙動を調べて";await sendMessage();requestAuxiliaryAI=originalAux;
-      return {rounds,redirected,finalized,content:activeChat().messages.at(-1).content,state:activeChat().resumeState?.status,status:els.statusText?.textContent};
+      els.prompt.value="繰り返し検出の検証";await sendMessage();
+      return {rounds,notice,content:activeChat().messages.at(-1).content,error:activeChat().messages.at(-1).error};
     });
-    assert.equal(stagnation.rounds,4);assert.equal(stagnation.redirected,true);assert.equal(stagnation.finalized,true);
-    assert.match(stagnation.content,/開始画面/);assert.equal(stagnation.state,"interrupted");
+    // Repeats are reported to the model, never used to stop it.
+    assert.equal(repeated.rounds,4);assert.equal(repeated.notice,true);assert.equal(repeated.error,undefined);
     const closure=await page.evaluate(async()=>{
       let requested=false,hasHistory=false;
-      streamRound=async messages=>{requested=true;hasHistory=messages.some(m=>typeof m.content==="string"&&m.content.includes("保存された実行記録"));return {msg:{role:"assistant",content:"モデルによる終了への返答"}}};
+      streamRound=async messages=>{requested=true;hasHistory=messages.some(m=>m.role==="tool");return {msg:{role:"assistant",content:"モデルによる終了への返答"}}};
       els.prompt.value="実装は終わったんじゃ?もう大丈夫ですよ";await sendMessage();
       return {requested,hasHistory,state:activeChat().resumeState,content:activeChat().messages.at(-1).content};
     });
     assert.equal(closure.requested,true);assert.equal(closure.hasHistory,true);assert.equal(closure.state,undefined);assert.equal(closure.content,"モデルによる終了への返答");
     const savedNotes=await page.evaluate(async()=>{
-      let round=0;streamRound=async()=>{
-        if(++round===1)return {msg:{role:"assistant",content:"",tool_calls:[{id:"notes",function:{name:"task_checkpoint",arguments:JSON.stringify({findings:["script loading confirmed"],ruled_out:["syntax problem"],next_steps:["inspect runtime"]})}}]}};
+      settings.planner="auto";let round=0;streamRound=async()=>{
+        if(++round===1)return {msg:{role:"assistant",content:"",tool_calls:[{id:"notes",function:{name:"update_plan",arguments:JSON.stringify({goal:"原因調査",steps:[{title:"inspect runtime",status:"pending"}],findings:["script loading confirmed"],ruled_out:["syntax problem"]})}}]}};
         throw new Error("notes interruption");
       };
-      els.prompt.value="引継ぎ内容の検証";await sendMessage();
-      return activeChat().resumeState.notes;
+      els.prompt.value="作業メモの検証";await sendMessage();
+      return activeChat().plan.notes;
     });
     assert.deepEqual(savedNotes.findings,["script loading confirmed"]);
     await page.reload();await page.waitForFunction(()=>db?.version===4&&chatHistoryReady);
-    assert.equal(await page.evaluate(()=>resumeContext(activeChat()).includes("inspect runtime")),true);
+    assert.equal(await page.evaluate(()=>JSON.stringify(apiMessages(activeChat())).includes("inspect runtime")),true);
     await page.evaluate(()=>{document.querySelector("#settingsDialog").close();setApiKey("test-password",false)});
     // A valid reasoning-only completion gets one bounded continuation, never a
     // silent "complete". Two empty rounds retain an interrupted checkpoint.
@@ -308,17 +307,17 @@ test("browser: stable streaming, real generation flow, scrolling and responsive 
     const empty=await page.evaluate(async()=>{
       let rounds=0;streamRound=async()=>{rounds++;return {msg:{role:"assistant",reasoning:"thinking only",content:"",tool_calls:[]}}};
       els.prompt.value="空回答を繰り返す検証";await sendMessage();
-      return {rounds,error:activeChat().messages.at(-1).error,state:activeChat().resumeState.status};
+      return {rounds,error:activeChat().messages.at(-1).error};
     });
-    assert.equal(empty.rounds,2);assert.match(empty.error,/回答・Tool呼び出しを返さず/);assert.equal(empty.state,"interrupted");
+    assert.equal(empty.rounds,2);assert.match(empty.error,/回答・Tool呼び出しを返さず/);
     const interrupted=await page.evaluate(async()=>{
       const saved=fetchChatResponse;
       fetchChatResponse=async()=>new Response('data: {"choices":[{"delta":{"reasoning":"partial thoughts"}}]}\n\n');
-      streamRound=async(messages,forced,onUpdate)=>consumeChatStream(await fetchChatResponse({}),{},onUpdate);
+      streamRound=async(messages,onUpdate)=>consumeChatStream(await fetchChatResponse({}),{},onUpdate);
       els.prompt.value="ストリーム切断の検証";await sendMessage();fetchChatResponse=saved;
-      return {error:activeChat().messages.at(-1).error,reasoning:activeChat().messages.at(-1).reasoning,state:activeChat().resumeState.status};
+      return {error:activeChat().messages.at(-1).error,reasoning:activeChat().messages.at(-1).reasoning};
     });
-    assert.match(interrupted.error,/終了通知なし/);assert.equal(interrupted.reasoning,"partial thoughts");assert.equal(interrupted.state,"interrupted");
+    assert.match(interrupted.error,/終了通知なし/);assert.equal(interrupted.reasoning,"partial thoughts");
     // Exercise actual sandbox execution, not a mocked model's claim of success.
     await page.evaluate(async()=>{
       await putFile("index.html",'<html><head><link rel="stylesheet" href="styles.css"></head><body><button id="startBtn">START GAME</button><div id="status">idle</div><script src="game.js"><'+'/script></body></html>');
@@ -381,7 +380,7 @@ test("browser: stable streaming, real generation flow, scrolling and responsive 
     assert.equal(history.count,71);assert.equal(history.length,6000000);assert.equal(history.image,"data:image/png;base64,AAAA");assert.equal(history.saveError,"");
     for(const text of [history.read,history.context,history.causeContext]){assert.match(text,/読込順/);assert.match(text,/defer/);assert.match(text,/load order confirmed/)}
     await page.evaluate(()=>{
-      streamRound=async(messages,forced,onUpdate)=>{
+      streamRound=async(messages,onUpdate)=>{
         onUpdate({role:"assistant",content:"進行中の途中説明を保存",reasoning:"保存されるThinking",tool_calls:[]});
         await persistChats();return new Promise(()=>{});
       };
@@ -393,8 +392,8 @@ test("browser: stable streaming, real generation flow, scrolling and responsive 
     });
     page.once("dialog",dialog=>dialog.accept());
     await page.reload();await page.waitForFunction(()=>chatHistoryReady);
-    const partial=await page.evaluate(()=>({message:activeChat().messages.at(-1),context:messageHistoryText(activeChat().messages.at(-1)),state:activeChat().resumeState.status}));
-    assert.equal(partial.message.content,"進行中の途中説明を保存");assert.equal(partial.message.reasoning,"保存されるThinking");assert.equal(partial.message._streaming,false);assert.match(partial.context,/途中説明/);assert.match(partial.message.error,/保存済みの途中経過/);assert.equal(partial.state,"interrupted");
+    const partial=await page.evaluate(()=>({message:activeChat().messages.at(-1),context:messageHistoryText(activeChat().messages.at(-1))}));
+    assert.equal(partial.message.content,"進行中の途中説明を保存");assert.equal(partial.message.reasoning,"保存されるThinking");assert.equal(partial.message._streaming,false);assert.match(partial.context,/途中説明/);assert.match(partial.message.error,/保存済みの途中経過/);
     // The intentional iframe exception is expected; every other page error fails.
     assert.ok(errors.every(error=>error.includes("runtime fixture")));
     assert.equal(errors.filter(error=>error.includes("runtime fixture")).length,1);

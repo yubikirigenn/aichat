@@ -12,38 +12,46 @@ const history=readFileSync(new URL("../public/history.js",import.meta.url),"utf8
 const ui=readFileSync(new URL("../public/chat-ui.js",import.meta.url),"utf8");
 const server=readFileSync(new URL("../server.mjs",import.meta.url),"utf8");
 const plain=value=>JSON.parse(JSON.stringify(value));
-function promptHarness(webSearchProvider="legacy"){
-  let omitted=0;
-  const fn=runInNewContext(history+html.slice(html.indexOf("function buildSystemPrompt("),html.indexOf("function makeLegacyWebPlugin("))+";({apiMessages,buildTools})",{
-    settings:{web:true,webResults:5,webMaxCalls:4,systemPrompt:"追加の固定指示"},
-    functionTools:[{type:"function",function:{name:"current_datetime"}}],webFunctionTools:[{type:"function",function:{name:"web_search"}}],
-    selectedModel:()=>({provider:"openrouter"}),clamp:(x,min,max)=>Math.min(max,Math.max(min,x)),
-    webSearchProvider,
-    resumeContext:()=>"",
-    conversationWindow:messages=>({messages,omitted,over_budget:false}),safeImageDataUrl:()=>false,
+function promptHarness(settings={web:true,webResults:5,systemPrompt:"追加の固定指示"}){
+  const fn=runInNewContext(history+html.slice(html.indexOf("function buildSystemPrompt("),html.indexOf("function isServerToolName("))+";({apiMessages,buildTools,buildSystemPrompt})",{
+    settings,HARNESS_NOTICE_PREFIX:"[ハーネス自動通知・利用者の発言ではありません]\n",
+    functionTools:[{type:"function",function:{name:"update_plan"}},{type:"function",function:{name:"workspace_read_file"}}],webFunctionTools:[{type:"function",function:{name:"web_search"}}],
+    selectedModel:()=>({provider:"openrouter"}),clamp:(x,min,max)=>Math.min(max,Math.max(min,x)),safeImageDataUrl:()=>false,
   });
-  return {...fn,setOmitted:value=>omitted=value};
+  return fn;
 }
-test("tool rounds and volatile recovery state preserve the static system/history prefix",()=>{
-  const p=promptHarness(),chat={messages:[{role:"user",content:"調べて"}]};
+test("tool rounds and kept tool history preserve the static system/history prefix",()=>{
+  const p=promptHarness(),chat={messages:[{role:"user",content:"調べて",at:"2026-11-27T12:40:00.000Z"}]};
   const first=plain(p.apiMessages(chat));
-  chat.messages.push({role:"assistant",content:"検索します",tool_calls:[{id:"t",type:"function",function:{name:"web_search",arguments:'{"query":"test"}'}}]},{role:"tool",tool_call_id:"t",name:"web_search",content:'{"ok":false}'});
-  const original=JSON.stringify(chat),retry=plain(p.apiMessages(chat,"別の検索語を試してください"));
-  assert.deepEqual(retry.slice(0,first.length),first);
-  assert.equal(retry.at(-1).role,"user");assert.match(retry.at(-1).content,/別の検索語/);
-  p.setOmitted(4);const trimmed=plain(p.apiMessages(chat,"復旧"));
-  assert.equal(trimmed[0].content,first[0].content);assert.doesNotMatch(trimmed.at(-1).content,/0〜3/);assert.ok(trimmed.some(m=>m.tool_call_id==="t"));
+  assert.match(first[1].content,/^\[送信: 2026-11-27\(金\) 21:40 JST\]\n調べて$/);
+  chat.messages.push({role:"assistant",content:"検索します",tool_calls:[{id:"t",type:"function",function:{name:"web_search",arguments:'{"query":"test"}'}}],internal:true},{role:"tool",tool_call_id:"t",name:"web_search",content:'{"ok":false}',internal:true});
+  const original=JSON.stringify(chat),next=plain(p.apiMessages(chat));
+  assert.deepEqual(next.slice(0,first.length),first);
+  assert.equal(next.at(-1).role,"tool");assert.equal(next.length,first.length+2);
   assert.equal(JSON.stringify(chat),original);
 });
-test("native search and client fallback share ordered function definitions without mutation",()=>{
-  const p=promptHarness(),native=plain(p.buildTools()),fallback=plain(p.buildTools(false));
-  assert.deepEqual(native.slice(0,fallback.length),fallback);
-  assert.deepEqual(plain(p.buildTools()),native);assert.deepEqual(fallback.map(t=>t.function.name),["current_datetime","web_search"]);
+test("earlier turns keep their tool calls/results; final answers are sent as written",()=>{
+  const p=promptHarness();
+  const chat={messages:[
+    {role:"user",content:"直して",at:"2026-11-27T00:00:00.000Z"},
+    {role:"assistant",content:"読みます",reasoning:"long private reasoning",reasoning_details:[{signature:"s"}],tool_calls:[{id:"r",type:"function",function:{name:"workspace_read_file",arguments:'{"path":"a.js"}'}}],hidden:true},
+    {role:"tool",tool_call_id:"r",name:"workspace_read_file",content:'{"path":"a.js"}\n--- content ---\n1\tconst a=1;',hidden:true},
+    {role:"user",content:"[ハーネス自動通知・利用者の発言ではありません]\n続き",harness:true,hidden:true,at:"2026-11-27T00:00:00.000Z"},
+    {role:"assistant",content:"修正しました",toolContextKept:true,toolEvents:[{name:"workspace_read_file",detail:{arguments:{path:"a.js"},result:{ok:true}}}],timeline:[{kind:"text",text:"読みます"},{kind:"text",text:"修正しました"}]},
+  ]};
+  const messages=plain(p.apiMessages(chat));
+  assert.equal(messages[2].tool_calls[0].id,"r");assert.equal(messages[2].reasoning,undefined);assert.equal(messages[2].reasoning_details[0].signature,"s");
+  assert.match(messages[3].content,/1\tconst a=1;/);
+  assert.doesNotMatch(messages[4].content,/送信:/);
+  assert.equal(messages[5].content,"修正しました");
 });
-test("Tavily selection keeps function search and disables OpenRouter native search",()=>{
-  const tools=plain(promptHarness("tavily").buildTools());
-  assert.deepEqual(tools.map(t=>t.function.name),["current_datetime","web_search"]);
-  assert.ok(!tools.some(t=>t.type.startsWith("openrouter:")));
+test("one web tool system for every provider; planner Off removes the plan tool",()=>{
+  const names=settings=>plain(promptHarness(settings).buildTools()).map(t=>t.function.name);
+  assert.deepEqual(names({web:true,planner:"auto"}),["update_plan","workspace_read_file","web_search"]);
+  assert.deepEqual(names({web:false,planner:"off"}),["workspace_read_file"]);
+  const tools=plain(promptHarness().buildTools());assert.ok(!tools.some(t=>t.type.startsWith("openrouter:")));
+  assert.match(promptHarness().buildSystemPrompt(),/ハーネス自動通知/);
+  assert.doesNotMatch(promptHarness({web:true,planner:"off"}).buildSystemPrompt(),/update_plan で計画/);
 });
 test("OpenRouter gets a validated conversation session; other providers get no unsupported hint",()=>{
   const adapt=runInNewContext(server.slice(server.indexOf("function adaptProviderBody("),server.indexOf("async function providerFetch("))+";adaptProviderBody");
@@ -69,17 +77,6 @@ test("cache usage distinguishes an actual zero hit from missing or partial metri
   assert.equal(readCacheUsage({prompt_tokens:100,prompt_cache_hit_tokens:0}).cached_tokens,0);
   assert.match(label({reported_rounds:0}),/未報告/);
   assert.match(label({prompt_tokens:2000,cached_tokens:1500,reported_rounds:1,total_rounds:2}),/75.0%.*1\/2 rounds/);
-});
-test("web fallback retries append instructions without rewriting prior messages",async()=>{
-  const requests=[];
-  const fn=runInNewContext(html.slice(html.indexOf("async function retryWithClientWebTools("),html.indexOf("async function streamRound("))+";retryWithClientWebTools",{
-    abortController:new AbortController(),DOMException,buildTools:()=>[],setStatus:()=>{},toast:()=>{},
-    performStreamRequest:async body=>{requests.push(plain(body));return {msg:{tool_calls:requests.length===1?[]:[{function:{name:"web_search"}}]}}},
-  });
-  const body={messages:[{role:"system",content:"固定"},{role:"user",content:"質問"}]},original=JSON.stringify(body);
-  const result=await fn(body);assert.equal(result.webFallback,true);assert.equal(requests.length,2);
-  for(const request of requests)assert.deepEqual(request.messages.slice(0,2),body.messages);
-  assert.deepEqual(requests[1].messages.slice(0,3),requests[0].messages);assert.equal(JSON.stringify(body),original);
 });
 test("non-streaming title response stays valid JSON instead of receiving an SSE prefix",async()=>{
   let handler,headers={},sent,writes=0;

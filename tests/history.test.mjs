@@ -26,7 +26,7 @@ test("live history snapshots restore progress and leave source data untouched",(
   const chat={id:"c",messages:[{role:"user",content:"task"},{role:"tool",internal:true,content:"large temporary context"}],resumeState:{status:"running"},liveTurn:{role:"assistant",content:"progress",timeline:[{kind:"text",text:"progress"}],toolEvents:[{name:"workspace_read_file"}],_streaming:true}};
   const saved=h.savedChatSnapshot(chat);
   assert.equal(saved.liveTurn,undefined);assert.equal(saved.messages.length,2);assert.equal(saved.messages.at(-1).content,"progress");
-  const restored=h.restoreChatSnapshot(saved);assert.equal(restored.resumeState.status,"interrupted");assert.equal(restored.messages.at(-1)._streaming,false);assert.match(restored.messages.at(-1).error,/保存済み/);
+  const restored=h.restoreChatSnapshot(saved);assert.equal(restored.resumeState,undefined);assert.equal(restored.messages.at(-1)._streaming,false);assert.match(restored.messages.at(-1).error,/保存済み/);
   assert.equal(chat.liveTurn._streaming,true);assert.equal(chat.messages.length,2);
 });
 test("all user messages take the model path; the automatic assistant acknowledgement is removed",()=>{

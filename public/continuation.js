@@ -1,6 +1,6 @@
-/* AI supervision and lossless-source context compaction. No tool execution here. */
+/* Lossless-source context compaction and transport waits. No tool execution here. */
 function contextSourceText(messages,start=0){
-  return messages.map((m,index)=>JSON.stringify({index:start+index,role:m.role,content:m.role==="assistant"&&!m.internal?messageHistoryText(m):m.content,images:m.images?.map(image=>({name:image.name,type:image.type,digest:evidenceHash(image.dataUrl||"")})),tool_calls:m.tool_calls,tool_call_id:m.tool_call_id,name:m.name})).join("\n");
+  return messages.map((m,index)=>JSON.stringify({index:start+index,role:m.role,content:m.role==="assistant"&&!m.internal&&!m.hidden?messageHistoryText(m):m.content,images:m.images?.map(image=>({name:image.name,type:image.type,digest:evidenceHash(image.dataUrl||"")})),tool_calls:m.tool_calls,tool_call_id:m.tool_call_id,name:m.name})).join("\n");
 }
 function usableContextSummary(chat){
   const summary=chat.contextSummary;
@@ -29,18 +29,6 @@ async function summarizeContextText(text,request,{signal,chunkChars=45000,target
     source=combined;
   }
 }
-function supervisorSnapshot(chat,round){
-  const user=chat.messages.findLast(m=>m.role==="user"&&!m.internal);
-  return {round,user_request:String(user?.content||"").slice(0,12000),plan:chat.plan,notes:chat.resumeState?.notes,summary:usableContextSummary(chat)?.text,
-    previous_decision:chat.supervision,recent_operations:chat.resumeState?.operations?.slice(-16),recent_explanations:chat.liveTurn?.timeline?.filter(entry=>entry.kind==="text").slice(-5).map(entry=>String(entry.text||"").slice(-2000)),recent_progress:String(chat.liveTurn?.content||chat.resumeState?.last_progress||"").slice(-4000)};
-}
-function parseSupervisorDecision(text){
-  const raw=String(text).trim().replace(/^```(?:json)?\s*/i,"").replace(/\s*```$/,"");
-  const value=JSON.parse(raw);
-  if(!["continue","revise","ask_user"].includes(value.action)||typeof value.reason!=="string"||!value.reason.trim()||typeof value.guidance!=="string"||(value.action!=="continue"&&!value.guidance.trim())||value.reason.length>3000||value.guidance.length>8000)throw new Error("監視AIの判断形式が不正です。");
-  return {action:value.action,reason:value.reason,guidance:value.guidance};
-}
-function supervisorDue(state,round,at=Date.now(),interval=3){return round>0&&(round-state.round>=interval||at-state.at>=60000)}
 function rateLimitDelay(value,at=Date.now()){
   if(value!=null&&value!==""&&Number.isFinite(Number(value)))return Math.max(1000,Number(value)*1000);
   const date=Date.parse(value);return Number.isFinite(date)?Math.max(1000,date-at):30000;
@@ -76,7 +64,7 @@ function recordContextUsage(chat,messages,model,usage,tools=[]){
   if(Number.isFinite(actual)&&actual>0)chat.contextUsage={key:model.key,actual,estimated:estimateContextTokens(messages,tools)};
 }
 function compactionBoundary(chat,{force=false}={}){
-  const messages=chat.messages,latestUser=messages.findLastIndex(m=>m.role==="user"&&!m.internal);
+  const messages=chat.messages,latestUser=messages.findLastIndex(m=>m.role==="user"&&!m.internal&&!m.hidden);
   const rounds=messages.map((m,i)=>m.role==="assistant"&&m.tool_calls?.length?i:-1).filter(i=>i>=0);
   // Retain the newest three complete call/result rounds (one on upstream overflow).
   const keep=force?1:3;

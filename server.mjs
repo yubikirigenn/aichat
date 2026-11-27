@@ -8,7 +8,7 @@ import { createAutoModelCatalog, modelRefreshInterval } from "./model-refresh.mj
 import { normalizeSearchOptions, runSearch, normalizeSearchQueries, runSearchBatch } from "./search.mjs";
 import { createXPostReader, parseXPostUrl } from "./x-post.mjs";
 import { createXSearcher, normalizeXSearch } from "./x-search.mjs";
-import { readWebPage } from "./web-reader.mjs";
+import { readWebPage, decodeWebBody, webContentKind, extractPdfText } from "./web-reader.mjs";
 import { createTavilySearcher } from "./tavily-search.mjs";
 import {
   PROVIDERS,
@@ -771,7 +771,7 @@ const SEARCH_BACKENDS = [
 ];
 
 
-function extractReadableText(html, maxChars) {
+function extractReadableText(html, maxChars, baseUrl = "") {
   let text = String(html || "");
   text = text
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -780,8 +780,17 @@ function extractReadableText(html, maxChars) {
     .replace(/<!--[\s\S]*?-->/g, " ");
   const titleMatch = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = stripHtml(titleMatch?.[1] || "").slice(0, 200);
+  // Navigation and page chrome rarely hold what the model is looking for.
+  text = text.replace(/<(svg|template|iframe|nav|footer|aside)\b[\s\S]*?<\/\1\s*>/gi, " ");
+  text = mainContentRegion(text) || text;
+  // Keep structure the model can use: headings, list items, table cells and
+  // links as [text](absolute URL) so it can follow them.
   text = text
-    .replace(/<\/(p|div|section|article|li|h[1-6]|br|tr)>/gi, "\n")
+    .replace(/<a\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1[^>]*>([\s\S]*?)<\/a\s*>/gi, (_all, _quote, href, inner) => markdownLink(inner, href, baseUrl))
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (_all, level, inner) => `\n\n${"#".repeat(Number(level))} ${stripHtml(inner).replace(/\s+/g, " ").trim()}\n\n`)
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<\/t[dh]\s*>/gi, " | ")
+    .replace(/<\/(p|div|section|article|main|header|li|ul|ol|h[1-6]|br|tr|table|blockquote|pre|figure|dd|dt)>/gi, "\n")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<[^>]+>/g, " ");
   text = decodeHtmlEntities(text)
@@ -792,6 +801,28 @@ function extractReadableText(html, maxChars) {
   const total_chars = text.length;
   if (text.length > maxChars) text = text.slice(0, maxChars);
   return { title, text, total_chars, truncated: total_chars > maxChars };
+}
+
+// Prefer <main>, then the span of <article> elements, when they hold real text.
+function mainContentRegion(html) {
+  const lower = html.toLowerCase();
+  for (const tag of ["main", "article"]) {
+    const start = lower.search(new RegExp(`<${tag}\\b`));
+    const end = lower.lastIndexOf(`</${tag}>`);
+    if (start < 0 || end <= start) continue;
+    const region = html.slice(start, end + tag.length + 3);
+    if (stripHtml(region).replace(/\s+/g, " ").trim().length >= 500) return region;
+  }
+  return null;
+}
+
+function markdownLink(inner, href, baseUrl) {
+  const label = stripHtml(inner).replace(/\s+/g, " ").trim();
+  if (!label) return " ";
+  let target;
+  try { target = new URL(decodeHtmlEntities(href).trim(), baseUrl || undefined); } catch { return label; }
+  if (!/^https?:$/.test(target.protocol)) return label;
+  return `[${label.slice(0, 200)}](${target.href})`;
 }
 
 function isPrivateOrLocalUrl(rawUrl) {
@@ -931,22 +962,39 @@ app.post("/api/web-fetch", async (req, res) => {
       },
     });
     const { contentType, raw } = response;
+    const body = response.body ?? Buffer.from(raw ?? "", "utf8");
+    const kind = webContentKind(contentType, body);
+    if (kind === "unsupported") {
+      return res.status(415).json({
+        error: { message: `この形式（${contentType || "不明"}）は読めません。HTML・テキスト・JSON・PDFに対応しています。`, code: "unsupported_content_type", next_action: "別の公開ページ（HTML版や要約ページ）を探してください。" },
+        url, proxy: true,
+      });
+    }
 
     let title = "";
     let content = "";
     let totalChars = 0;
+    let pages;
     // Retain a bounded full document for browser-side search/range reads.
     // max_chars still controls the initial excerpt, not the stored document.
     const retainFull = req.body?.include_full_content === true;
     const extractionLimit = retainFull ? 20_000_000 : maxChars;
-    if (/text\/html|application\/xhtml/i.test(contentType) || /<html[\s>]/i.test(raw.slice(0, 2000))) {
-      const extracted = extractReadableText(raw, extractionLimit);
-      title = extracted.title;
-      content = extracted.text;
-      totalChars = extracted.total_chars;
+    if (kind === "pdf") {
+      const pdf = await extractPdfText(body).catch(error => { throw Object.assign(new Error(`PDFの本文を抽出できませんでした: ${error.message}`), { code: "pdf_extract_failed" }); });
+      pages = pdf.pages;
+      totalChars = pdf.text.length;
+      content = pdf.text.slice(0, extractionLimit);
     } else {
-      totalChars = raw.length;
-      content = raw.slice(0, extractionLimit);
+      const decoded = response.body ? decodeWebBody(body, contentType) : raw;
+      if (kind === "html") {
+        const extracted = extractReadableText(decoded, extractionLimit, response.final_url || url);
+        title = extracted.title;
+        content = extracted.text;
+        totalChars = extracted.total_chars;
+      } else {
+        totalChars = decoded.length;
+        content = decoded.slice(0, extractionLimit);
+      }
     }
 
     return res.json({
@@ -959,6 +1007,8 @@ app.post("/api/web-fetch", async (req, res) => {
       ...(retainFull ? { full_content: content, stored_chars: content.length, full_content_truncated: totalChars > content.length } : {}),
       fetched_bytes: response.bytes,
       content_type: contentType,
+      content_kind: kind,
+      ...(pages ? { pages } : {}),
       status: response.status,
       final_url: response.final_url, attempts: response.attempts,
       retrieved_at: new Date().toISOString(),

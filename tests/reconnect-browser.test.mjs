@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 
-test("browser reconnects after offline and reload, without an extra user message or model start",{skip:!process.env.CHAT_UI_BROWSER},async()=>{
+test("browser reconnects after offline and reload without an extra user message, and regenerates lost deliveries",{skip:!process.env.CHAT_UI_BROWSER},async()=>{
   const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||"playwright");
   const server=spawn(process.execPath,["server.mjs"],{env:{...process.env,MODEL_AUTO_REFRESH:"false",PORT:"31303",APP_ACCESS_PASSWORD:"browser-test-password"},stdio:["ignore","pipe","pipe"]});
   let browser;
@@ -45,7 +45,8 @@ test("browser reconnects after offline and reload, without an extra user message
     await page.waitForFunction(()=>!activeChat().pendingRound);assert.equal(cancels,1);
     await page.evaluate(()=>window.dispatchEvent(new Event("online")));assert.equal(starts,3);
     await page.evaluate(()=>{els.prompt.value="記録消失テスト";void sendMessage()});await page.waitForFunction(()=>activeChat().liveTurn?.content==="前半");
-    lost=true;await page.waitForFunction(()=>!running&&activeChat().messages.at(-1)?.error?.includes("一時記録がありません"));
-    assert.equal(starts,4);assert.deepEqual(errors,[]);
+    // A lost delivery (redeploy/restart) is regenerated up to 3 times, then reported as a restart.
+    lost=true;await page.waitForFunction(()=>!running&&activeChat().messages.at(-1)?.error?.includes("再起動"),null,{timeout:60000});
+    assert.equal(starts,7);assert.deepEqual(errors,[]);
   }finally{await browser?.close();server.kill();await once(server,"exit")}
 });

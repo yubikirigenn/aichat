@@ -7,13 +7,14 @@
   "scripts": {
     "start": "node server.mjs",
     "dev": "node --watch server.mjs",
-    "check": "node --check server.mjs && node --check model-refresh.mjs && node --check detached-chat.mjs && node --check models.mjs && node --check search.mjs && node --check tavily-search.mjs && node --check web-reader.mjs && node --check x-post.mjs && node --check x-search.mjs && node --check public/chat-ui.js && node --check public/harness.js && node --check public/history.js && node --check public/reconnect.js && node --check public/continuation.js",
+    "check": "node --check server.mjs && node --check model-refresh.mjs && node --check detached-chat.mjs && node --check models.mjs && node --check search.mjs && node --check tavily-search.mjs && node --check web-reader.mjs && node --check x-post.mjs && node --check x-search.mjs && node --check public/chat-ui.js && node --check public/harness.js && node --check public/history.js && node --check public/reconnect.js && node --check public/continuation.js && node --check public/workspace-tools.js",
     "test": "node --test"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "unpdf": "^2.2.3"
   }
 }
