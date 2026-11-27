@@ -8,7 +8,7 @@ import { createAutoModelCatalog, modelRefreshInterval } from "./model-refresh.mj
 import { normalizeSearchOptions, runSearch, normalizeSearchQueries, runSearchBatch } from "./search.mjs";
 import { createXPostReader, parseXPostUrl } from "./x-post.mjs";
 import { createXSearcher, normalizeXSearch } from "./x-search.mjs";
-import { readWebPage, decodeWebBody, webContentKind, extractPdfText } from "./web-reader.mjs";
+import { readWebPage, decodeWebBody, webContentKind, extractPdfText, isPrivateOrLocalUrl } from "./web-reader.mjs";
 import { createTavilySearcher } from "./tavily-search.mjs";
 import {
   PROVIDERS,
@@ -823,35 +823,6 @@ function markdownLink(inner, href, baseUrl) {
   try { target = new URL(decodeHtmlEntities(href).trim(), baseUrl || undefined); } catch { return label; }
   if (!/^https?:$/.test(target.protocol)) return label;
   return `[${label.slice(0, 200)}](${target.href})`;
-}
-
-function isPrivateOrLocalUrl(rawUrl) {
-  try {
-    const url = new URL(rawUrl);
-    if (!["http:", "https:"].includes(url.protocol)) return true;
-    const host = url.hostname.toLowerCase();
-    if (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      host === "0.0.0.0" ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal")
-    ) {
-      return true;
-    }
-    // Block obvious private IPv4 ranges.
-    const ipv4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-    if (ipv4) {
-      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-      if (a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a === 0) {
-        return true;
-      }
-    }
-    return false;
-  } catch {
-    return true;
-  }
 }
 
 app.post("/api/web-search", async (req, res) => {

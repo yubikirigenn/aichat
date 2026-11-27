@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readWebPage, webPageByteLimit, decodeWebBody, webContentKind, extractPdfText } from "../web-reader.mjs";
+import { readWebPage, webPageByteLimit, decodeWebBody, webContentKind, extractPdfText, isPrivateOrLocalUrl, isBlockedAddress, guardedLookup } from "../web-reader.mjs";
+import http from "node:http";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
@@ -71,7 +73,7 @@ test("web-fetch route keeps the document beyond 50000 characters while bounding 
 
 function routeHarness(response,extra={}){
   const source=readFileSync(new URL("../server.mjs",import.meta.url),"utf8");
-  const helpers=runInNewContext(source.slice(source.indexOf("function extractReadableText("),source.indexOf("function isPrivateOrLocalUrl("))+";({extractReadableText})",{
+  const helpers=runInNewContext(source.slice(source.indexOf("function extractReadableText("),source.indexOf('app.post("/api/web-search"'))+";({extractReadableText})",{
     URL,stripHtml:value=>value.replace(/<[^>]+>/g,""),decodeHtmlEntities:value=>value.replace(/&amp;/g,"&"),
   });
   let handler;
@@ -114,4 +116,21 @@ trailer<</Root 1 0 R>>
   const fetchImage=routeHarness({raw:"",body:image,bytes:image.length,contentType:"image/png",status:200,final_url:"https://example.com/a.png",attempts:1});
   const refused=await fetchImage({url:"https://example.com/a.png"});
   assert.equal(refused.status,415);assert.equal(refused.result.error.code,"unsupported_content_type");
+});
+
+test("internal addresses are blocked in every literal form, public ones are allowed",()=>{
+  for(const url of ["http://localhost/","http://foo.localhost/","http://printer.local/","http://[::1]/","http://[::ffff:127.0.0.1]/","http://169.254.169.254/latest/meta-data","http://100.64.0.1/","http://0x7f000001/","http://2130706433/","http://10.1.2.3/","http://172.16.0.1/","http://192.168.1.1/","http://[fd00::1]/","http://[fe80::1]/","http://[64:ff9b::7f00:1]/","http://0.0.0.0/","file:///etc/passwd","not a url"])
+    assert.equal(isPrivateOrLocalUrl(url),true,url);
+  for(const url of ["https://example.com/","https://8.8.8.8/","http://[2606:4700:4700::1111]/","https://172.32.0.1/"])
+    assert.equal(isPrivateOrLocalUrl(url),false,url);
+  assert.equal(isBlockedAddress("::ffff:10.0.0.1"),true);assert.equal(isBlockedAddress("1.1.1.1"),false);assert.equal(isBlockedAddress("garbage"),true);
+});
+test("names that resolve to internal addresses are refused at connect time",async()=>{
+  const blocked=await new Promise(resolve=>guardedLookup("localhost",{},error=>resolve(error)));
+  assert.equal(blocked.code,"blocked_url");
+  const server=http.createServer((_req,res)=>res.end("INTERNAL")).listen(0,"127.0.0.1");await once(server,"listening");
+  try{
+    // The default fetch is guarded even when the caller adds no URL check (e.g. a redirect target).
+    await assert.rejects(readWebPage(`http://localhost:${server.address().port}/`,{retryDelay:async()=>{}}),error=>error.code==="blocked_url"&&error.retryable===false&&error.attempts===1);
+  }finally{server.close()}
 });

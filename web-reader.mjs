@@ -1,3 +1,48 @@
+import { BlockList, isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns";
+import { Agent, fetch as undiciFetch } from "undici";
+
+// Addresses a public web page must never resolve to: loopback, private,
+// link-local (cloud metadata), carrier-grade NAT, reserved and multicast
+// ranges. IPv4-mapped IPv6 addresses are checked against the IPv4 rules.
+const BLOCKED_ADDRESSES = new BlockList();
+for (const [network, prefix] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4]]) BLOCKED_ADDRESSES.addSubnet(network, prefix, "ipv4");
+for (const [network, prefix] of [["::", 127], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]]) BLOCKED_ADDRESSES.addSubnet(network, prefix, "ipv6");
+export function isBlockedAddress(address) {
+  const family = isIP(String(address));
+  if (!family) return true;
+  return BLOCKED_ADDRESSES.check(String(address), family === 6 ? "ipv6" : "ipv4");
+}
+// Fast check of the URL itself (scheme, local names, IP literals). Host names
+// are additionally checked against their resolved addresses at connect time.
+export function isPrivateOrLocalUrl(rawUrl) {
+  let url;
+  try { url = new URL(rawUrl); } catch { return true; }
+  if (!["http:", "https:"].includes(url.protocol)) return true;
+  let host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (!host || host === "localhost" || /\.(?:localhost|local|internal|home\.arpa)$/.test(host)) return true;
+  return isIP(host) ? isBlockedAddress(host) : false;
+}
+// DNS lookup used for every connection: rejects names that resolve to a
+// blocked address, so DNS rebinding cannot reach internal services.
+export function guardedLookup(hostname, options, callback) {
+  if (typeof options === "function") { callback = options; options = {}; }
+  const opts = typeof options === "number" ? { family: options } : { ...options };
+  dnsLookup(hostname, { ...opts, all: true }, (error, addresses) => {
+    if (error) return callback(error);
+    const blocked = addresses.find(entry => isBlockedAddress(entry.address));
+    if (blocked) return callback(Object.assign(new Error(`内部ネットワークのアドレス（${blocked.address}）には接続できません。`), { code: "blocked_url" }));
+    if (opts.all) return callback(null, addresses);
+    callback(null, addresses[0].address, addresses[0].family);
+  });
+}
+const guardedAgent = new Agent({ connect: { lookup: guardedLookup } });
+export function guardedFetch(url, init = {}) {
+  if (isPrivateOrLocalUrl(url)) return Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("ローカル・内部ネットワークのURLには接続できません。"), { code: "blocked_url" }) }));
+  return undiciFetch(url, { ...init, dispatcher: guardedAgent });
+}
+
 export function webFailure(error) {
   const status = Number(error?.upstream_status || 0), cause = String(error?.cause?.code || error?.network_code || "");
   const timeout = ["AbortError", "TimeoutError"].includes(error?.name);
@@ -11,7 +56,7 @@ export function webPageByteLimit(value = process.env.WEB_FETCH_MAX_BYTES) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100_000_000) throw new Error("WEB_FETCH_MAX_BYTESは1〜100000000の整数で設定してください。");
   return limit;
 }
-export async function readWebPage(url, { fetchImpl = fetch, validateUrl = () => {}, timeoutMs = 10000, retryDelay = () => new Promise(resolve => setTimeout(resolve, 250)), headers = {}, maxBytes = webPageByteLimit() } = {}) {
+export async function readWebPage(url, { fetchImpl = guardedFetch, validateUrl = () => {}, timeoutMs = 10000, retryDelay = () => new Promise(resolve => setTimeout(resolve, 250)), headers = {}, maxBytes = webPageByteLimit() } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 100_000_000) throw new Error("取得サイズ上限が不正です。");
   for (let attempt = 1; attempt <= 2; attempt++) {
     let current = url;
@@ -47,6 +92,8 @@ export async function readWebPage(url, { fetchImpl = fetch, validateUrl = () => 
         return { raw: body.toString("utf8"), body, bytes: size, contentType: response.headers.get("content-type") || "", status: response.status, final_url: current, attempts: attempt };
       }
     } catch (error) {
+      const blocked = [error, error?.cause].find(item => item?.code === "blocked_url");
+      if (blocked) throw Object.assign(new Error(blocked.message || "ローカル・内部ネットワークのURLには接続できません。"), { code: "blocked_url", retryable: false, attempts: attempt, next_action: "公開されている別のURLを使ってください。" });
       const details = webFailure(error);
       if (!details.retryable || details.upstream_status === 429 || attempt === 2) throw Object.assign(new Error(details.code === "web_fetch_timeout" ? "URLの取得がタイムアウトしました。" : error.message || "Web読取に失敗しました。"), details, { code: error.code || details.code, attempts: attempt });
       await retryDelay();
