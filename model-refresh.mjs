@@ -26,18 +26,23 @@ function entry(provider,id,name,options={}){
 function unique(models){if(new Set(models.map(m=>m.key)).size!==models.length)throw new Error("duplicate models");return models}
 export function parseOpenRouterCatalog(data){
   if(!Array.isArray(data?.data)||!data.data.length)throw new Error("missing model catalog");
-  const models=[];
+  const models=[];let malformed=0;
   for(const row of data.data){
-    if(!row||typeof row.id!=="string")throw new Error("invalid catalog row");
+    // One unusual row (e.g. a "~vendor/model-latest" alias or missing metadata)
+    // is skipped; it must not block updating every other free route.
+    if(!row||typeof row.id!=="string"||!idPattern.test(row.id)){if(String(row?.id).endsWith(":free"))malformed++;continue}
     if(!(row.id.endsWith(":free")||row.id==="openrouter/free")||!zero(row.pricing?.prompt)||!zero(row.pricing?.completion))continue;
     if(!row.architecture?.output_modalities?.includes("text"))continue;
-    if(!positive(row.context_length)||!Array.isArray(row.supported_parameters)||!Array.isArray(row.architecture.input_modalities))throw new Error("missing capabilities");
+    if(!positive(row.context_length)||!Array.isArray(row.supported_parameters)||!Array.isArray(row.architecture.input_modalities)||typeof row.name!=="string"||!row.name.trim()){malformed++;continue}
     models.push(entry("openrouter",row.id,row.name,{
       vision:row.architecture.input_modalities.includes("image"),contextLength:row.context_length,maxOutputTokens:positive(row.top_provider?.max_completion_tokens),
       supportsTools:row.supported_parameters.includes("tools"),supportsReasoning:row.supported_parameters.includes("reasoning"),
       supportsTemperature:row.supported_parameters.includes("temperature"),expiresAt:row.expiration_date,
     }));
   }
+  // Free rows exist but none could be read: a schema change, so keep the last
+  // good list. Zero free rows is a real result (e.g. everything became paid).
+  if(!models.length&&malformed)throw new Error("no usable free routes");
   return unique(models);
 }
 function jsonArrayAt(text,key){
@@ -163,7 +168,7 @@ export function createAutoModelCatalog({seed=MODEL_CATALOG,fetchImpl=fetch,now=D
     inFlight=Promise.all(Object.keys(MODEL_SOURCES).map(async id=>{
       status[id].lastAttempt=new Date(now()).toISOString();
       try{const result=await load(id);if(lifetime.signal.aborted)return;groups.set(id,Object.freeze(result));status[id].updatedAt=new Date(now()).toISOString();status[id].error=null}
-      catch{status[id].error="source_unavailable_or_schema_changed"}
+      catch(error){status[id].error="source_unavailable_or_schema_changed";console.warn(`Model catalog refresh failed (${id}): ${String(error?.message||error).slice(0,200)}`)}
     })).finally(()=>{inFlight=null});return inFlight;
   }
   return {

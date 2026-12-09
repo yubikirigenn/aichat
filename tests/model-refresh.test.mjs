@@ -113,3 +113,9 @@ test("client polling defers catalog changes while a turn runs, coalesces reads a
   await Promise.all([api.loadModelCatalog(),api.loadModelCatalog()]);assert.equal(reads,1);assert.equal(context.modelCatalog.length,1);assert.equal(rendered,0);assert.equal(context.settings.model,"old");
   context.running=false;api.applyPendingModelCatalog();assert.equal(context.modelCatalog.length,2);assert.equal(rendered,1);assert.equal(context.settings.model,"old");
 });
+test("one unusual OpenRouter row (e.g. a ~alias) is skipped instead of blocking the whole refresh",()=>{
+  const ok={id:"vendor/model:free",name:"Model",pricing:{prompt:"0",completion:"0"},context_length:131072,supported_parameters:["tools"],architecture:{input_modalities:["text"],output_modalities:["text"]},top_provider:{max_completion_tokens:8192}};
+  const result=parseOpenRouterCatalog({data:[{...ok,id:"~vendor/model-latest:free"},{...ok,id:"broken:free",context_length:null},ok]});
+  assert.deepEqual(result.map(m=>m.id),["vendor/model:free"]);
+  assert.throws(()=>parseOpenRouterCatalog({data:[{...ok,id:"~vendor/model-latest:free"}]}),/no usable free routes/);
+});
