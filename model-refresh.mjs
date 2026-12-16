@@ -5,6 +5,7 @@ export const MODEL_SOURCES=Object.freeze({
   tokenharbor:"https://tokenharbor.ai/models",
   gemini:"https://ai.google.dev/gemini-api/docs/pricing",
   groq:"https://console.groq.com/docs/rate-limits",
+  crowllm:"https://crowllm.com/api/pricing",
 });
 const GROQ_MODELS="https://console.groq.com/docs/models";
 const idPattern=/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/;
@@ -76,6 +77,34 @@ export function parseTokenHarborCatalog(html,seed=MODEL_CATALOG){
     })];
   }));
 }
+// CrowLLM (new-api pricing): a route is free only when it is priced at exactly
+// zero, not merely named ":free" (several ":free" IDs there are charged).
+// Capabilities come from CrowLLM's official facts or the curated snapshot;
+// an unknown route gets no tools or image input instead of a guess.
+export function parseCrowLLMCatalog(data,seed=MODEL_CATALOG){
+  if(data?.success!==true||!Array.isArray(data?.data)||!data.data.length)throw new Error("missing pricing catalog");
+  const facts=new Map(Object.entries(data.official_pricing||{}).map(([id,value])=>[id.toLowerCase(),value?.facts]));
+  const models=[];let malformed=0;
+  for(const row of data.data){
+    const id=row?.model_name;
+    if(typeof id!=="string"||!id.endsWith(":free"))continue;
+    if(!idPattern.test(id)||!Array.isArray(row.enable_groups)||!Array.isArray(row.supported_endpoint_types)){malformed++;continue}
+    const priced=row.quota_type===0?!zero(row.model_ratio)||!zero(row.model_price):row.quota_type===1?!zero(row.model_price):true;
+    if(priced||!row.enable_groups.includes("free")||!row.supported_endpoint_types.includes("openai"))continue;
+    const fact=facts.get(id.slice(0,-5).toLowerCase()),prior=seed.find(m=>m.provider==="crowllm"&&m.id===id);
+    const inputs=Array.isArray(fact?.input_modalities)?fact.input_modalities:null;
+    const vision=inputs?inputs.includes("image"):prior?.vision===true;
+    models.push(entry("crowllm",id,prior?.name||id.slice(0,-5),{
+      vision,inputModalities:vision?["text","image"]:["text"],
+      contextLength:positive(fact?.context)||prior?.contextLength||undefined,maxOutputTokens:positive(fact?.output)||prior?.maxOutputTokens||undefined,
+      supportsTools:typeof fact?.tool_call==="boolean"?fact.tool_call:prior?.supportsTools===true,
+      supportsReasoning:true,supportsTemperature:prior?.supportsTemperature??true,
+      note:prior?.note||"CrowLLMの料金表で無料（料金0）を確認したルートです。Tool・画像対応は未確認のため無効です（会話のみ）。",
+    }));
+  }
+  if(!models.length&&malformed)throw new Error("no usable free routes");
+  return unique(models);
+}
 function plain(text){return text.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,"").replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi,"").replace(/<\/(?:td|th)>/gi," | ").replace(/<\/(?:tr|p|div|h[1-6])>/gi,"\n").replace(/<[^>]+>/g,"").replace(/&nbsp;|&#160;/g," ").replace(/&amp;/g,"&").replace(/\*\*/g,"")}
 function tableRows(html){return [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(match=>[...match[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(cell=>plain(cell[1]).replace(/\s+/g," ").trim()))}
 export function parseGroqCatalog(limits,models,seed=MODEL_CATALOG){
@@ -138,7 +167,7 @@ export function createAutoModelCatalog({seed=MODEL_CATALOG,fetchImpl=fetch,now=D
   const status=Object.fromEntries(Object.keys(MODEL_SOURCES).map(id=>[id,{source:MODEL_SOURCES[id],updatedAt:null,lastAttempt:null,error:null}]));
   const lifetime=new AbortController();let inFlight=null,timer=null,lastAttempt=null;
   async function read(url){
-    const hosts=new Set(["openrouter.ai","tokenharbor.ai","www.tokenharbor.ai","ai.google.dev","aistudio.google.com","console.groq.com"]);
+    const hosts=new Set(["openrouter.ai","tokenharbor.ai","www.tokenharbor.ai","ai.google.dev","aistudio.google.com","console.groq.com","crowllm.com"]);
     const signal=AbortSignal.any([lifetime.signal,AbortSignal.timeout(20000)]);let response;
     for(let hop=0;hop<4;hop++){
       const target=new URL(url);if(target.protocol!=="https:"||!hosts.has(target.hostname)||target.port&&target.port!=="443"||target.username||target.password)throw new Error("unsafe source redirect");
@@ -156,6 +185,7 @@ export function createAutoModelCatalog({seed=MODEL_CATALOG,fetchImpl=fetch,now=D
     const source=await read(MODEL_SOURCES[id]);
     if(id==="openrouter")return parseOpenRouterCatalog(JSON.parse(source));
     if(id==="tokenharbor")return parseTokenHarborCatalog(source,seed);
+    if(id==="crowllm")return parseCrowLLMCatalog(JSON.parse(source),seed);
     if(id==="groq")return parseGroqCatalog(source,await read(GROQ_MODELS),seed);
     const ids=parseGeminiFreeIds(source);
     return mapConcurrent(ids,async modelId=>parseGeminiModel(modelId,await read("https://ai.google.dev/gemini-api/docs/models/"+modelId),seed));

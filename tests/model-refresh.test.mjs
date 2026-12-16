@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 import {MODEL_CATALOG,DEFAULT_MODEL} from "../models.mjs";
-import {MODEL_SOURCES,createAutoModelCatalog,modelRefreshInterval,parseOpenRouterCatalog,parseTokenHarborCatalog,parseGroqCatalog,parseGeminiFreeIds,parseGeminiModel} from "../model-refresh.mjs";
+import {MODEL_SOURCES,createAutoModelCatalog,modelRefreshInterval,parseCrowLLMCatalog,parseOpenRouterCatalog,parseTokenHarborCatalog,parseGroqCatalog,parseGeminiFreeIds,parseGeminiModel} from "../model-refresh.mjs";
 
 const at=Date.parse("2026-11-10T00:00:00Z");
 const orRow=(id="test/new:free",extra={})=>({id,name:"New model",pricing:{prompt:"0",completion:"0"},context_length:262144,architecture:{input_modalities:["text","image"],output_modalities:["text"]},supported_parameters:["tools","reasoning","temperature"],top_provider:{max_completion_tokens:32768},...extra});
@@ -93,7 +93,7 @@ test("unsafe redirects and oversized catalog bodies do not replace a good snapsh
 test("shutdown aborts in-flight source reads, and known paid routes are removed rather than preserved",async()=>{
   let cancelled=0;
   const pending=createAutoModelCatalog({fetchImpl:(_url,{signal})=>new Promise((resolve,reject)=>signal.addEventListener("abort",()=>{cancelled++;reject(signal.reason)},{once:true}))});
-  const refreshing=pending.refresh();pending.close();await refreshing;assert.equal(cancelled,4);
+  const refreshing=pending.refresh();pending.close();await refreshing;assert.equal(cancelled,Object.keys(MODEL_SOURCES).length);
   const f=fixtureFetch(),catalog=createAutoModelCatalog({fetchImpl:f.fetch});await catalog.refresh();
   f.sources[MODEL_SOURCES.openrouter]=JSON.stringify({data:[orRow("test/new:free",{pricing:{prompt:0,completion:1}})]});
   f.sources[MODEL_SOURCES.tokenharbor]=JSON.stringify({freeRows:[thRow({priceIn:1})]});
@@ -118,4 +118,20 @@ test("one unusual OpenRouter row (e.g. a ~alias) is skipped instead of blocking 
   const result=parseOpenRouterCatalog({data:[{...ok,id:"~vendor/model-latest:free"},{...ok,id:"broken:free",context_length:null},ok]});
   assert.deepEqual(result.map(m=>m.id),["vendor/model:free"]);
   assert.throws(()=>parseOpenRouterCatalog({data:[{...ok,id:"~vendor/model-latest:free"}]}),/no usable free routes/);
+});
+
+test("CrowLLM: only routes priced at exactly zero are free; capabilities come from official facts or are left off",()=>{
+  const row=(model_name,extra={})=>({model_name,quota_type:0,model_ratio:0,model_price:0,completion_ratio:1,enable_groups:["free","pro"],supported_endpoint_types:["openai","openai-response"],...extra});
+  const data={success:true,data:[
+    row("verified-vl:free"),row("unknown-new:free"),
+    row("charged-ratio:free",{model_ratio:0.07}),row("charged-call:free",{quota_type:1,model_price:0.02}),
+    row("pro-only:free",{enable_groups:["pro"]}),row("responses-only:free",{supported_endpoint_types:["openai-response"]}),
+    row("no-suffix-model"),row("~alias:free"),
+  ],official_pricing:{"Verified-VL":{facts:{context:1000000,output:65536,tool_call:true,input_modalities:["text","image"]}}}};
+  const models=parseCrowLLMCatalog(data,[]);
+  assert.deepEqual(models.map(m=>m.id),["verified-vl:free","unknown-new:free"]);
+  assert.equal(models[0].supportsTools,true);assert.equal(models[0].vision,true);assert.equal(models[0].contextLength,1000000);
+  assert.equal(models[1].supportsTools,false);assert.equal(models[1].vision,false);
+  assert.throws(()=>parseCrowLLMCatalog({success:false,data:[]}));
+  assert.deepEqual(parseCrowLLMCatalog({success:true,data:[row("now-paid:free",{model_ratio:1})]},[]),[]);
 });

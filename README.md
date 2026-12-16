@@ -102,6 +102,8 @@ GroqのThinkingは[公式仕様](https://console.groq.com/docs/reasoning)に合�
 
 Geminiは[Google公式料金表](https://ai.google.dev/gemini-api/docs/pricing)で無料入力・出力のあるチャットモデルを登録し、[OpenAI互換API](https://ai.google.dev/gemini-api/docs/openai)へ接続します。画像入力・Function Tool・ストリーミングに対応。検索はこのアプリのFunction Toolを使用し、Googleの有料Groundingには切り替えません。Google AI Studioで**Free Tier**のプロジェクトを選び、そのキーを使用してください。有料Tierでは同じモデルでも課金されます。確認後のみ `GEMINI_FREE_TIER_CONFIRMED=true` を設定してください。この値は管理者の確認記録であって、Googleの課金状態を自動検証したり無料利用を強制するものではありません。無料枠にはレート・日次制限とデータ利用条件があり、上限時に別の有料モデルへ自動切替しません。
 
+CrowLLMは[OpenAI互換API](https://crowllm.com/v1)へサーバーから接続します。[料金API](https://crowllm.com/api/pricing)で料金が0（`quota_type` 0かつ`model_ratio`・`model_price`が0、またはリクエスト単価0）で、`free`グループに含まれる`:free`ルートだけを登録し、6時間ごとに再確認します。名前に`:free`が付いていても料金が設定されているID（2026-12-17時点で`deepseek-v4-flash-0731:free`、`glm-5.3-flash:free`、`glm-4.7-flash:free`など）は登録しません。Tool・画像対応・コンテキスト長は、CrowLLM公式の仕様情報か、同じモデルのOpenRouter掲載情報がある場合だけ有効にし、それ以外のルートは会話のみとして扱います。Thinkingの制御は未公開のため、モデルの既定動作を使います。無料ルートのレート制限・提供継続は保証されません。
+
 1. GitHub でこのリポジトリを Render に接続します。
 2. Environment Variables に設定します。
    - `APP_ACCESS_PASSWORD`: アプリに入力するアクセスパスワード
@@ -109,6 +111,7 @@ Geminiは[Google公式料金表](https://ai.google.dev/gemini-api/docs/pricing)�
    - `GROQ_API_KEY`: Groqを使う場合のAPIキー
    - `TOKENHARBOR_API_KEY`: Token HarborのAPIキー（`thk_live_…`）
    - `TOKENHARBOR_FREE_ACCESS_CONFIRMED`: 無料利用・データ保存条件を確認し有効化した場合のみ`true`（既定`false`）
+   - `CROWLLM_API_KEY`: CrowLLMを使う場合のAPIキー
    - `GEMINI_API_KEY`: Google AI StudioのFree TierプロジェクトのAPIキー
    - `GEMINI_FREE_TIER_CONFIRMED`: 上記を確認した場合のみ`true`（既定`false`）
    - `EXPERIENTIAL_LABS_API_KEY`: 現在は送信停止のため使用しません

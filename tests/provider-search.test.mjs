@@ -180,3 +180,15 @@ test("anonymous continuation is accepted only when there is one possible call",a
     [{function:{arguments:'"Gemini"}'}}],
   ]),/ID・index/);
 });
+
+test("CrowLLM gets only standard chat fields and keeps its key out of errors",()=>{
+  const server=readFileSync(new URL("../server.mjs",import.meta.url),"utf8");
+  const adapt=runInNewContext(server.slice(server.indexOf("function adaptProviderBody("),server.indexOf("async function providerFetch("))+";adaptProviderBody");
+  const model=MODEL_CATALOG.find(m=>m.provider==="crowllm"&&m.supportsTools);
+  const body=adapt(PROVIDERS.crowllm,{model:model.id,reasoning:{enabled:true},plugins:[{id:"web"}],extra_body:{x:1},tools:[{type:"function",function:{name:"web_search"}}],tool_choice:"auto",
+    messages:[{role:"assistant",content:"",reasoning:"r",reasoning_details:[{s:1}],tool_calls:[{id:"a",type:"function",function:{name:"web_search",arguments:"{}"}}]}]},model);
+  assert.equal(body.reasoning,undefined);assert.equal(body.plugins,undefined);assert.equal(body.extra_body,undefined);
+  assert.equal(body.messages[0].reasoning,undefined);assert.equal(body.messages[0].reasoning_details,undefined);assert.equal(body.tools.length,1);
+  const redact=runInNewContext(server.slice(server.indexOf("function redactSecrets("),server.indexOf("function parseErrorBody("))+";redactSecrets");
+  assert.doesNotMatch(redact("invalid key sk-abcdefghijklmnopqrstuvwxyz123456"),/sk-abcdefghij/);
+});

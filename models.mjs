@@ -39,6 +39,17 @@ export const PROVIDERS = Object.freeze({
     freeLabel: "課金確認中・停止",
     docsUrl: "https://platform.experientiallabs.ai/models",
   }),
+  crowllm: Object.freeze({
+    id: "crowllm",
+    label: "CrowLLM",
+    baseUrl: "https://crowllm.com/v1",
+    keyEnv: "CROWLLM_API_KEY",
+    // OpenAI-compatible gateway; thinking controls are not documented, so the
+    // model default is used (see adaptProviderBody).
+    supportsReasoning: true,
+    freeLabel: "FREE",
+    docsUrl: "https://crowllm.com/pricing",
+  }),
   openrouter: Object.freeze({
     id: "openrouter",
     label: "OpenRouter",
@@ -104,6 +115,30 @@ const OPENROUTER_FREE_MODELS = Object.freeze([
   ["openrouter/free","Free Models Router",{"vision":true,"contextLength":200000,"maxOutputTokens":null,"supportsTools":true,"supportsReasoning":true}]
 ]);
 
+// CrowLLM routes priced at exactly zero (quota_type 0, model_ratio 0,
+// model_price 0) in https://crowllm.com/api/pricing on 2026-12-17. Some other
+// ":free" IDs there are charged and are excluded. Capabilities are set only
+// from CrowLLM's official facts or the same model's OpenRouter listing;
+// otherwise tools and image input stay off rather than being guessed.
+const CROWLLM_NOTE = "CrowLLMの料金表で無料（料金0）を確認したルートです。";
+const CROWLLM_UNVERIFIED = CROWLLM_NOTE + "Tool・画像対応は未確認のため無効です（会話のみ）。";
+const CROWLLM_FREE_MODELS = Object.freeze([
+  ["minimax-m3.1-flash:free", "MiniMax M3.1 Flash", { vision: true, inputModalities: ["text", "image"], contextLength: 1000000, maxOutputTokens: 524288, note: CROWLLM_NOTE }],
+  ["step-5-preview:free", "Step 5 Preview", { vision: true, inputModalities: ["text", "image"], contextLength: 1000000, maxOutputTokens: 65536, note: CROWLLM_NOTE }],
+  ["nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra", { contextLength: 1000000, maxOutputTokens: 65536, note: CROWLLM_NOTE }],
+  ["nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL", { vision: true, inputModalities: ["text", "image"], contextLength: 1000000, maxOutputTokens: 131072, note: CROWLLM_NOTE }],
+  ["nemotron-3.5-super-vl-120b-a12b:free", "Nemotron 3.5 Super VL 120B", { vision: true, inputModalities: ["text", "image"], contextLength: 1000000, maxOutputTokens: 131072, note: CROWLLM_NOTE }],
+  ["nemotron-3.5-lightning-30b-a3b:free", "Nemotron 3.5 Lightning", { contextLength: 1000000, maxOutputTokens: 65536, note: CROWLLM_NOTE }],
+  ...[
+    ["particle-1:free", "Particle 1"], ["particle-1-uncensored:free", "Particle 1 Uncensored"], ["muse-ember-1-1:free", "Muse Ember 1.1"],
+    ["laguna-xs-2.1:free", "Laguna XS 2.1"], ["glm-4.6v-flash:free", "GLM 4.6V Flash"], ["solar-mini4:free", "Solar Mini 4"],
+    ["nemotron-3-ultra-550b-a55b-uncensored:free", "Nemotron 3 Ultra Uncensored"], ["nemotron-3.5-lightning-30b-a3b-uncensored:free", "Nemotron 3.5 Lightning Uncensored"],
+    ["nemotron-3.5-bolt-e4b:free", "Nemotron 3.5 Bolt E4B"], ["k2-horizon-375b-a23b:free", "K2 Horizon 375B"], ["k2-horizon-375b-a23b-uncensored:free", "K2 Horizon 375B Uncensored"],
+    ["jais-3-mova-36b-a4b:free", "Jais 3 Mova 36B"], ["crow-roleplay:free", "Crow Roleplay"],
+  ].map(([id, name]) => [id, name, { supportsTools: false, note: CROWLLM_UNVERIFIED }]),
+]);
+const CROWLLM_MODEL_CATALOG = CROWLLM_FREE_MODELS.map(([id, name, options]) => model("crowllm", id, name, options));
+
 const OPENROUTER_MODEL_CATALOG = OPENROUTER_FREE_MODELS.map(
   ([id, name, options]) => model("openrouter", id, name, options),
 );
@@ -135,6 +170,9 @@ export const MODEL_CATALOG = Object.freeze([
 
   // OpenRouter zero-priced text-generation endpoints checked on 2026-11-09.
   ...OPENROUTER_MODEL_CATALOG,
+
+  // CrowLLM zero-priced routes checked on 2026-12-17.
+  ...CROWLLM_MODEL_CATALOG,
 ]);
 
 export const DEFAULT_MODEL = MODEL_CATALOG.find(

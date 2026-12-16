@@ -19,6 +19,8 @@ services:
         sync: false
       - key: TOKENHARBOR_FREE_ACCESS_CONFIRMED
         value: "false"
+      - key: CROWLLM_API_KEY
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_FREE_TIER_CONFIRMED

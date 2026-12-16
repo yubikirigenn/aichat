@@ -105,6 +105,7 @@ function redactSecrets(value) {
     .replace(/thk_[A-Za-z0-9_-]+/g, "[redacted]")
     .replace(/tvly-[A-Za-z0-9_-]+/g, "[redacted]")
     .replace(/sk-or-v1-[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, "[redacted]")
     .replace(/Bearer\s+[^\s"']+/gi, "Bearer [redacted]");
 }
 
@@ -207,6 +208,16 @@ function adaptProviderBody(provider, body, model = null) {
     adapted.messages = (adapted.messages || []).map(message => {
       const { reasoning: _reasoning, reasoning_details: _details, ...rest } = message;
       if (message.role === "assistant" && message.tool_calls?.length && /^(deepseek|mimo)-/.test(adapted.model) && message.reasoning) rest.reasoning_content = message.reasoning;
+      return rest;
+    });
+  }
+  if (provider.id === "crowllm") {
+    // new-api gateway: thinking controls are undocumented, so use the model
+    // default and send only standard OpenAI chat fields.
+    delete adapted.reasoning; delete adapted.reasoning_effort;
+    delete adapted.plugins; delete adapted.extra_body; delete adapted.service_tier;
+    adapted.messages = (adapted.messages || []).map(message => {
+      const { reasoning: _reasoning, reasoning_details: _details, ...rest } = message;
       return rest;
     });
   }
