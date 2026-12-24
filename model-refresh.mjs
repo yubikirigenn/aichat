@@ -80,7 +80,8 @@ export function parseTokenHarborCatalog(html,seed=MODEL_CATALOG){
 // CrowLLM (new-api pricing): a route is free only when it is priced at exactly
 // zero, not merely named ":free" (several ":free" IDs there are charged).
 // Capabilities come from CrowLLM's official facts or the curated snapshot;
-// an unknown route gets no tools or image input instead of a guess.
+// an unknown route gets no image input, but is offered tools (the client
+// retries without them if the upstream rejects tools).
 export function parseCrowLLMCatalog(data,seed=MODEL_CATALOG){
   if(data?.success!==true||!Array.isArray(data?.data)||!data.data.length)throw new Error("missing pricing catalog");
   const facts=new Map(Object.entries(data.official_pricing||{}).map(([id,value])=>[id.toLowerCase(),value?.facts]));
@@ -97,9 +98,9 @@ export function parseCrowLLMCatalog(data,seed=MODEL_CATALOG){
     models.push(entry("crowllm",id,prior?.name||id.slice(0,-5),{
       vision,inputModalities:vision?["text","image"]:["text"],
       contextLength:positive(fact?.context)||prior?.contextLength||undefined,maxOutputTokens:positive(fact?.output)||prior?.maxOutputTokens||undefined,
-      supportsTools:typeof fact?.tool_call==="boolean"?fact.tool_call:prior?.supportsTools===true,
+      supportsTools:typeof fact?.tool_call==="boolean"?fact.tool_call:prior?.supportsTools!==false,
       supportsReasoning:true,supportsTemperature:prior?.supportsTemperature??true,
-      note:prior?.note||"CrowLLMの料金表で無料（料金0）を確認したルートです。Tool・画像対応は未確認のため無効です（会話のみ）。",
+      note:prior?.note||"CrowLLMの料金表で無料（料金0）を確認したルートです。Tool対応は未公表のため送信して試し、拒否された場合は会話のみに切り替えます。画像入力は未確認のため無効です。",
     }));
   }
   if(!models.length&&malformed)throw new Error("no usable free routes");

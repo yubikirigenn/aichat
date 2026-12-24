@@ -218,6 +218,8 @@ function adaptProviderBody(provider, body, model = null) {
     delete adapted.plugins; delete adapted.extra_body; delete adapted.service_tier;
     adapted.messages = (adapted.messages || []).map(message => {
       const { reasoning: _reasoning, reasoning_details: _details, ...rest } = message;
+      // DeepSeek requires its reasoning back on tool-call turns.
+      if (message.role === "assistant" && message.tool_calls?.length && /^deepseek-/.test(adapted.model) && message.reasoning) rest.reasoning_content = message.reasoning;
       return rest;
     });
   }

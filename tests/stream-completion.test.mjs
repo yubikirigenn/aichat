@@ -73,3 +73,16 @@ test("server restarts are retryable by code, unlike user stops",()=>{
   assert.equal(helpers.restartableGenerationError({code:"user_cancelled"}),false);
   assert.equal(helpers.restartableGenerationError(new Error("x")),false);
 });
+
+test("a route that rejects tools is retried once without them; other errors keep failing",async()=>{
+  const roundSource=html.slice(html.indexOf("const RESTART_ERROR_CODES="),html.indexOf("async function sendMessage("));
+  const run=message=>{const bodies=[],events=[];const fn=runInNewContext(roundSource+";streamRound",{
+    getApiKey:()=>"test",selectedModel:()=>({provider:"crowllm",id:"m:free",supportsTools:true}),activeChat:()=>({id:"c"}),abortController:new AbortController(),
+    settings:{temperature:0.4,maxTokens:1000},buildTools:()=>[{function:{name:"web_search"}}],
+    performStreamRequest:async body=>{bodies.push(body);if(body.tools)throw Object.assign(new Error(message),{httpStatus:400});return {msg:{content:"ok"}}},
+  });return {bodies,events,call:()=>fn([{role:"user",content:"q"}],null,e=>events.push(e))}};
+  const rejected=run("This model does not support tool calling");
+  assert.equal((await rejected.call()).msg.content,"ok");assert.equal(rejected.bodies.length,2);assert.equal(rejected.events[0].id,"tools-rejected");
+  await rejected.call();assert.equal(rejected.bodies.length,3);
+  const other=run("messages: invalid tool arguments");await assert.rejects(other.call());assert.equal(other.bodies.length,1);
+});

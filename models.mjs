@@ -119,9 +119,10 @@ const OPENROUTER_FREE_MODELS = Object.freeze([
 // model_price 0) in https://crowllm.com/api/pricing on 2026-12-17. Some other
 // ":free" IDs there are charged and are excluded. Capabilities are set only
 // from CrowLLM's official facts or the same model's OpenRouter listing;
-// otherwise tools and image input stay off rather than being guessed.
+// otherwise image input stays off, and tools are offered: the client falls back
+// to a tool-free request if the upstream rejects them.
 const CROWLLM_NOTE = "CrowLLMの料金表で無料（料金0）を確認したルートです。";
-const CROWLLM_UNVERIFIED = CROWLLM_NOTE + "Tool・画像対応は未確認のため無効です（会話のみ）。";
+const CROWLLM_UNVERIFIED = CROWLLM_NOTE + "Tool対応は未公表のため送信して試し、拒否された場合は会話のみに切り替えます。画像入力は未確認のため無効です。";
 const CROWLLM_FREE_MODELS = Object.freeze([
   ["minimax-m3.1-flash:free", "MiniMax M3.1 Flash", { vision: true, inputModalities: ["text", "image"], contextLength: 1000000, maxOutputTokens: 524288, note: CROWLLM_NOTE }],
   ["step-5-preview:free", "Step 5 Preview", { vision: true, inputModalities: ["text", "image"], contextLength: 1000000, maxOutputTokens: 65536, note: CROWLLM_NOTE }],
@@ -135,7 +136,7 @@ const CROWLLM_FREE_MODELS = Object.freeze([
     ["nemotron-3-ultra-550b-a55b-uncensored:free", "Nemotron 3 Ultra Uncensored"], ["nemotron-3.5-lightning-30b-a3b-uncensored:free", "Nemotron 3.5 Lightning Uncensored"],
     ["nemotron-3.5-bolt-e4b:free", "Nemotron 3.5 Bolt E4B"], ["k2-horizon-375b-a23b:free", "K2 Horizon 375B"], ["k2-horizon-375b-a23b-uncensored:free", "K2 Horizon 375B Uncensored"],
     ["jais-3-mova-36b-a4b:free", "Jais 3 Mova 36B"], ["crow-roleplay:free", "Crow Roleplay"],
-  ].map(([id, name]) => [id, name, { supportsTools: false, note: CROWLLM_UNVERIFIED }]),
+  ].map(([id, name]) => [id, name, { note: CROWLLM_UNVERIFIED }]),
 ]);
 const CROWLLM_MODEL_CATALOG = CROWLLM_FREE_MODELS.map(([id, name, options]) => model("crowllm", id, name, options));
 

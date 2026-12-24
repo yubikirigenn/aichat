@@ -131,7 +131,8 @@ test("CrowLLM: only routes priced at exactly zero are free; capabilities come fr
   const models=parseCrowLLMCatalog(data,[]);
   assert.deepEqual(models.map(m=>m.id),["verified-vl:free","unknown-new:free"]);
   assert.equal(models[0].supportsTools,true);assert.equal(models[0].vision,true);assert.equal(models[0].contextLength,1000000);
-  assert.equal(models[1].supportsTools,false);assert.equal(models[1].vision,false);
+  assert.equal(models[1].supportsTools,true);assert.equal(models[1].vision,false);
+  data.official_pricing["unknown-new"]={facts:{tool_call:false}};assert.equal(parseCrowLLMCatalog(data,[])[1].supportsTools,false);
   assert.throws(()=>parseCrowLLMCatalog({success:false,data:[]}));
   assert.deepEqual(parseCrowLLMCatalog({success:true,data:[row("now-paid:free",{model_ratio:1})]},[]),[]);
 });
