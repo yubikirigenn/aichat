@@ -1817,7 +1817,7 @@ function apiMessages(c){
       if(m.images?.some(image=>safeImageDataUrl(image?.dataUrl)))x.content=[{type:"text",text:stamp+(m.content||"この画像を確認してください。")},...m.images.filter(image=>safeImageDataUrl(image?.dataUrl)).map(image=>({type:"image_url",image_url:{url:image.dataUrl}}))];
       else x.content=stamp+(m.content??"");
     }
-    if(m.role==="assistant"&&m.tool_calls)x.tool_calls=m.tool_calls;
+    if(m.role==="assistant"&&m.tool_calls)x.tool_calls=typeof replayableToolCalls==="function"?replayableToolCalls(m.tool_calls):m.tool_calls;
     // Earlier turns keep signed reasoning_details but not their plain reasoning text.
     if(m.role==="assistant"&&m.reasoning&&!m.hidden)x.reasoning=m.reasoning;
     if(m.role==="assistant"&&m.reasoning_details)x.reasoning_details=m.reasoning_details;
@@ -1926,7 +1926,9 @@ async function consumeChatStream(res,body,onUpdate){
       if(data.usage)usage=data.usage;
       const ch=data.choices?.[0];
       if(!ch)return;
-      const d=ch.delta||{};
+      // Some gateways send a whole message, or the legacy function_call field.
+      const d={...(ch.delta||ch.message||{})};
+      if(d.function_call&&!d.tool_calls)d.tool_calls=[{index:0,type:"function",function:d.function_call}];
 
       if(typeof d.content==="string")msg.content+=d.content;
       if(typeof d.reasoning==="string")msg.reasoning+=d.reasoning;
@@ -1942,7 +1944,7 @@ async function consumeChatStream(res,body,onUpdate){
           if(!t&&indexed&&(!p.id||!indexed.id||indexed.id===p.id))t=indexed;
           if(!t&&!p.id&&!hasIndex){
             if(msg.tool_calls.length===1)t=msg.tool_calls[0];
-            else throw new Error("ツール応答のID・indexがなく、複数の呼び出しを区別できません。混在を防ぐため生成を停止しました。");
+            else if(msg.tool_calls.length||!p.function?.name)throw new Error("ツール応答のID・indexがなく、複数の呼び出しを区別できません。混在を防ぐため生成を停止しました。");
           }
           if(!t){
             t={id:"",type:"function",function:{name:"",arguments:""}};
@@ -1954,7 +1956,8 @@ async function consumeChatStream(res,body,onUpdate){
           if(p.type)t.type=p.type;
           // APIs may repeat a complete name on each arguments fragment.
           if(p.function?.name&&p.function.name!==t.function.name)t.function.name+=p.function.name;
-          if(p.function?.arguments)t.function.arguments+=p.function.arguments;
+          const args=p.function?.arguments;
+          if(args)t.function.arguments+=typeof args==="string"?args:JSON.stringify(args);
           if(p.extra_content)t.extra_content=p.extra_content;
         }
       }
@@ -1974,7 +1977,10 @@ async function consumeChatStream(res,body,onUpdate){
       const lines=buf.split("\n");buf=lines.pop()||"";
       for(const raw of lines){consume(raw);if(sawDone)break}
     }
-    if(!sawDone&&!finish)throw new Error("生成ストリームが終了通知なしで切断されました。途中結果を保存しました。続きから再開してください。");
+    // A call whose JSON arguments are complete is usable even if the gateway
+    // closed the stream without a finish notice.
+    if(!sawDone&&!finish&&!(msg.tool_calls.length&&msg.tool_calls.every(completeToolCall)))throw Object.assign(new Error("生成ストリームが終了通知なしで切断されました。途中結果を保存しました。続きから再開してください。"),{code:"stream_incomplete"});
+    finish=normalizeFinishReason(finish);
     // "length" is returned to the caller, which continues automatically.
     if(finish&&!["stop","tool_calls","function_call","length"].includes(finish))throw new Error(`生成が完了せず停止しました（${finish}）。途中結果を保存しました。`);
   }catch(error){error.partialMessage=msg;throw error}
@@ -1984,15 +1990,71 @@ async function consumeChatStream(res,body,onUpdate){
   }
 
   msg.tool_calls=msg.tool_calls.filter(Boolean);
+  if(!msg.tool_calls.length&&finish!=="length")recoverTextToolCalls(msg,body?.tools);
+  const callIds=new Set();
+  for(const call of msg.tool_calls){
+    // The next request must carry unique IDs and JSON arguments.
+    if(!call.id||callIds.has(call.id))call.id="call_"+Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>b.toString(16).padStart(2,"0")).join("");
+    callIds.add(call.id);
+    if(!call.function.arguments.trim())call.function.arguments="{}";
+  }
   if(!msg.reasoning)delete msg.reasoning;
   if(!msg.reasoning_details.length)delete msg.reasoning_details;
   if(!msg.annotations.length)delete msg.annotations;
   return {msg,usage,finish};
 }
 
+function completeToolCall(call){
+  if(!call?.function?.name)return false;
+  try{const args=JSON.parse(call.function.arguments);return !!args&&typeof args==="object"&&!Array.isArray(args)}catch{return false}
+}
+function normalizeFinishReason(reason){
+  const value=typeof reason==="string"?reason.toLowerCase():reason;
+  return ({tool_use:"tool_calls",tool_call:"tool_calls",end_turn:"stop",eos:"stop",stop_sequence:"stop",max_tokens:"length"})[value]||value;
+}
+// Some routes print the model's native call markup as text (sometimes inside
+// the reasoning). Only a trailing block naming an offered tool is accepted.
+function recoverTextToolCalls(msg,tools){
+  const offered=new Map((tools||[]).filter(tool=>tool?.function?.name).map(tool=>[tool.function.name,tool.function.parameters?.properties||{}]));
+  if(!offered.size)return;
+  const field=msg.content.trim()?"content":"reasoning",text=msg[field];
+  const tail=/(?:<tool_call>(?:(?!<tool_call>)[\s\S])*?<\/tool_call>\s*)+$/.exec(text);if(!tail)return;
+  const calls=[];
+  for(const [,inner] of tail[0].matchAll(/<tool_call>([\s\S]*?)<\/tool_call>/g)){
+    const block=inner.trim();let name,args;
+    const typed=pairs=>Object.fromEntries(pairs.map(([,key,raw])=>{
+      const value=raw.replace(/^\n|\n$/g,""),type=offered.get(name)?.[key.trim()]?.type;
+      if(type==="string")return [key.trim(),value];
+      try{return [key.trim(),JSON.parse(value)]}catch{return [key.trim(),value]}
+    }));
+    if(block.startsWith("{")){
+      try{const data=JSON.parse(block);name=data.name;args=data.arguments??data.parameters??{};if(typeof args==="string")args=JSON.parse(args)}catch{return}
+    }else if(/^<function=/.test(block)){
+      name=/^<function=([^>\s]+)>/.exec(block)?.[1];args=typed([...block.matchAll(/<parameter=([^>]+)>([\s\S]*?)<\/parameter>/g)]);
+    }else{
+      name=/^[\w.-]+/.exec(block)?.[0];args=typed([...block.matchAll(/<arg_key>([\s\S]*?)<\/arg_key>\s*<arg_value>([\s\S]*?)<\/arg_value>/g)]);
+    }
+    if(!offered.has(name)||!args||typeof args!=="object"||Array.isArray(args))return;
+    calls.push({id:"",type:"function",function:{name,arguments:JSON.stringify(args)}});
+  }
+  msg[field]=text.slice(0,tail.index).trimEnd();msg.tool_calls=calls;
+}
+// Broken arguments stay visible to the model but must be valid JSON upstream.
+function replayableToolCalls(calls){
+  return calls.map(call=>{
+    const raw=call.function?.arguments;
+    if(completeToolCall(call))return call;
+    return {...call,function:{...call.function,arguments:JSON.stringify(String(raw||"").trim()?{_invalid_arguments:String(raw).slice(0,2000)}:{})}};
+  });
+}
 // A redeploy/restart loses the in-memory delivery; the model round has no side
 // effects (tools run in this browser), so it is safe to request it again.
 const RESTART_ERROR_CODES=new Set(["delivery_lost","server_restarting"]);
+// CrowLLM's free routes fail often; one failed round must not end a long tool
+// run. Tools are not re-run: only this model round is requested again.
+function retryableProviderError(error,provider){
+  return provider==="crowllm"&&!error?.authFailure&&([408,500,502,503,504].includes(Number(error?.httpStatus))||["stream_incomplete","upstream_stream_interrupted"].includes(error?.code));
+}
 function restartableGenerationError(error){return RESTART_ERROR_CODES.has(error?.code)}
 // Models without tool support cannot receive tool protocol messages.
 function withoutToolProtocol(messages){
@@ -2118,7 +2180,7 @@ async function sendMessage({recover=false}={}){
   const cacheUsage={prompt_tokens:0,cached_tokens:0,cache_write_tokens:0,reported_rounds:0,total_rounds:0};
   const failureTracker=createToolFailureTracker(),repeatTracker=createRepeatTracker();
   // contentPrefix/textRound join an answer that the output limit split across rounds.
-  let emptyContinuations=0,lengthContinuations=0,restartRetries=0,lastContextRecovery="",contentPrefix="",textRound=null;
+  let emptyContinuations=0,lengthContinuations=0,restartRetries=0,providerRetries=0,lastContextRecovery="",contentPrefix="",textRound=null;
   const auxiliaryStart={...(c.auxiliaryUsage||{})};
   const auxiliaryDelta=()=>({requests:(c.auxiliaryUsage?.requests||0)-(auxiliaryStart.requests||0),tokens:(c.auxiliaryUsage?.tokens||0)-(auxiliaryStart.tokens||0),cost:(c.auxiliaryUsage?.cost||0)-(auxiliaryStart.cost||0),reported:(c.auxiliaryUsage?.reported||0)-(auxiliaryStart.reported||0)});
   const pushInternal=message=>c.messages.push({...message,internal:true,turnKey});
@@ -2149,11 +2211,18 @@ async function sendMessage({recover=false}={}){
           renderStreamingAssistant(node,uiMsg);setStatus("サーバー再起動を検知 · 生成をやり直し中","busy");
           await waitForRateLimit(String(3*restartRetries),abortController.signal);rounds--;continue;
         }
+        if(retryableProviderError(error,selected.provider)&&!abortController.signal.aborted&&providerRetries<3){
+          providerRetries++;delete c.recoveringRound;
+          upsertActivity(uiMsg,"provider-retry",selected.name,"running",`提供元のエラーのためやり直しています（${providerRetries}/3）: ${String(error.message||"").slice(0,200)}`);
+          renderStreamingAssistant(node,uiMsg);setStatus("提供元エラー · 自動再試行","busy");
+          await waitForRateLimit(String(2*providerRetries),abortController.signal);rounds--;continue;
+        }
         const signature=evidenceHash(contextSourceText(c.messages));
         if(/context[_ -]?(?:length|window)|maximum context|too many input tokens|input.{0,40}exceeds.{0,40}tokens|exceed.{0,40}context/i.test(error.message||"")&&lastContextRecovery!==signature){lastContextRecovery=signature;if(await compressChatContext(c,{force:true}))continue}
         throw error;
       }
       if(restartRetries){upsertActivity(uiMsg,"server-restart","Render","done","再起動後に生成をやり直しました");restartRetries=0}
+      if(providerRetries){upsertActivity(uiMsg,"provider-retry",selected.name,"done","やり直しに成功しました");providerRetries=0}
       const {msg,usage,finish}=response;
       recordContextUsage(c,msgs,selected,usage,buildTools());
       flushStreamingAssistantRender(node,uiMsg);

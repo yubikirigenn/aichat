@@ -7,7 +7,7 @@ const source=html.slice(html.indexOf("async function consumeChatStream("),html.i
 const event=data=>"data: "+JSON.stringify(data)+"\n\n";
 const choice=(delta,finish_reason)=>({choices:[{delta,finish_reason}]});
 function request(body,extra={}){
-  return runInNewContext(source+";(async(body,onUpdate)=>consumeChatStream(await fetchChatResponse(body),body,onUpdate))",{setTimeout,clearTimeout,TextDecoder,getApiKey:()=>"test",abortController:new AbortController(),fetchChatResponse:async()=>new Response(body),...extra});
+  return runInNewContext(source+";(async(body,onUpdate)=>consumeChatStream(await fetchChatResponse(body),body,onUpdate))",{setTimeout,clearTimeout,TextDecoder,crypto,getApiKey:()=>"test",abortController:new AbortController(),fetchChatResponse:async()=>new Response(body),...extra});
 }
 test("SSE flushes the final unterminated data line and accepts explicit stop without DONE",async()=>{
   const r=await request(event(choice({content:"one"}))+"data: "+JSON.stringify(choice({content:"two"},"stop")))({});
@@ -85,4 +85,37 @@ test("a route that rejects tools is retried once without them; other errors keep
   assert.equal((await rejected.call()).msg.content,"ok");assert.equal(rejected.bodies.length,2);assert.equal(rejected.events[0].id,"tools-rejected");
   await rejected.call();assert.equal(rejected.bodies.length,3);
   const other=run("messages: invalid tool arguments");await assert.rejects(other.call());assert.equal(other.bodies.length,1);
+});
+
+test("nonstandard gateway tool calls become executable calls with unique IDs and JSON arguments",async()=>{
+  const done="data: [DONE]\n\n",tools=[{function:{name:"read",parameters:{properties:{path:{type:"string"},line:{type:"integer"}}}}}];
+  const call=(extra,args)=>({tool_calls:[{...extra,function:{name:"read",arguments:args}}]}),full='{"path":"1","line":2}';
+  const streams=[
+    event(choice(call({index:0},full),"tool_calls"))+done,
+    event(choice(call({},full),"tool_calls"))+done,
+    event(choice(call({index:0,id:"a"},JSON.parse(full)),"tool_calls"))+done,
+    event(choice(call({index:0,id:"a"},full),"tool_use"))+done,
+    event(choice(call({index:0,id:"a"},full))),
+    event({choices:[{message:{content:"",...call({id:"a"},full)},finish_reason:"tool_calls"}]})+done,
+    event(choice({function_call:{name:"read",arguments:full}},"function_call"))+done,
+    event(choice({content:'確認します\n<tool_call>\n{"name":"read","arguments":'+full+'}\n</tool_call>'},"stop"))+done,
+    event(choice({content:"<tool_call>\n<function=read>\n<parameter=path>\n1\n</parameter>\n<parameter=line>\n2\n</parameter>\n</function>\n</tool_call>"},"stop"))+done,
+    event(choice({reasoning:"読む<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>1</arg_value>\n<arg_key>line</arg_key>\n<arg_value>2</arg_value>\n</tool_call>"},"stop"))+done,
+  ];
+  for(const [index,stream] of streams.entries()){
+    const {msg}=await request(stream)({tools});
+    assert.equal(msg.tool_calls.length,1,String(index));assert.ok(msg.tool_calls[0].id,String(index));
+    assert.equal(msg.tool_calls[0].function.name,"read");assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments),{path:"1",line:2},String(index));
+    assert.doesNotMatch(msg.content,/tool_call/);
+  }
+  const empty=await request(event(choice(call({index:0,id:"a"},""),"tool_calls"))+done)({tools});assert.equal(empty.msg.tool_calls[0].function.arguments,"{}");
+  // Truncated calls, unoffered tools and quoted examples are never executed.
+  await assert.rejects(request(event(choice(call({index:0,id:"a"},'{"path":'))))({tools}),error=>error.code==="stream_incomplete");
+  for(const content of ['<tool_call>{"name":"other","arguments":{}}</tool_call>','例: <tool_call>{"name":"read","arguments":{}}</tool_call> と書きます'])
+    assert.equal((await request(event(choice({content},"stop"))+done)({tools})).msg.tool_calls.length,0);
+});
+test("only CrowLLM transient failures are retried",()=>{
+  const f=runInNewContext(html.slice(html.indexOf("const RESTART_ERROR_CODES="),html.indexOf("async function streamRound("))+";retryableProviderError");
+  assert.equal(f({httpStatus:503},"crowllm"),true);assert.equal(f({code:"stream_incomplete"},"crowllm"),true);
+  for(const args of [[{httpStatus:400},"crowllm"],[{httpStatus:401,authFailure:true},"crowllm"],[{httpStatus:503},"gemini"]])assert.equal(f(...args),false);
 });
